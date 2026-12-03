@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
-## Unreleased
+## v0.2.0-alpha.2 - 2026-12-03
 
 ### Added
 - Configuration: optional `~/.config/polyscribe/config.toml` (`POLYSCRIBE_CONFIG` override) supporting `engine`, `gpu_backend`, `language`, `voxtral_model`, `models_dir`, and `plugins_dir`. CLI flags override `config.toml`.
@@ -16,6 +16,9 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - Transcribe: `--engine auto` only emits the cloud-upload notice when audio inputs are present, not on JSON-only merges.
 - Dependencies: upgraded workspace major versions (`thiserror` 2, `directories` 6, `toml` 1, `reqwest` 0.13, `sha2` 0.11, `which` 8, `cliclack` 0.5, `clap_mangen` 0.3) while keeping MSRV 1.88.
 - CI & Docs: consolidated roadmap in `ROADMAP.md` (removed `TODO.md`), added `AGENTS.md`, moved CI to `.gitea/workflows/ci.yml` (`ubuntu-26.04`), and streamlined branching/release docs for Gitea `main`.
+
+### Fixed
+- Tests: create `0700` temporary and config directories in YouTube cache and cookie tests and isolate E2E config so the test suite passes under permissive umasks (such as `0002`).
 
 ## v0.2.0-alpha.1 - 2026-11-24
 
