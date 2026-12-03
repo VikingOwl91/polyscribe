@@ -43,6 +43,17 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_polyscribe")
 }
 
+fn polyscribe_cmd() -> Command {
+    let mut cmd = Command::new(bin());
+    cmd.env(
+        "POLYSCRIBE_CONFIG",
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/.absent-config.toml"),
+    )
+    .env_remove("MISTRAL_API_KEY")
+    .env_remove("POLYSCRIBE_MISTRAL_TOKEN_FILE");
+    cmd
+}
+
 /// Path to a committed test fixture.
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -134,7 +145,7 @@ fn write_wav(path: &Path, samples: &[i16]) {
 }
 
 fn transcribe_json(audio: &Path, model: &Path) -> Vec<OutputEntry> {
-    let output = Command::new(bin())
+    let output = polyscribe_cmd()
         .args(["--no-interaction", "--no-progress", "transcribe"])
         .arg(audio)
         .args(["--json", "--language", "en"])
@@ -182,7 +193,7 @@ fn e2e_transcribe_speech_fixture_with_real_model() {
     let out_dir = tmp.path().join("out");
 
     // Run the actual CLI executable with the pinned model.
-    let output = Command::new(bin())
+    let output = polyscribe_cmd()
         .args(["--no-interaction", "--no-progress"])
         .arg("transcribe")
         .arg(&audio)
@@ -410,7 +421,7 @@ fn e2e_multiple_files_load_the_model_once() {
 
     // The verbose output reports the model load, so the number of loads can
     // be counted.
-    let output = Command::new(bin())
+    let output = polyscribe_cmd()
         .args(["-vv", "--no-interaction", "--no-progress"])
         .arg("transcribe")
         .arg(&first)
@@ -460,7 +471,7 @@ fn e2e_long_recording_keeps_the_timeline_contiguous() {
     write_repeated_fixture(&audio, 12);
     let out_dir = tmp.path().join("out");
 
-    let output = Command::new(bin())
+    let output = polyscribe_cmd()
         .args(["--no-interaction", "--no-progress"])
         .arg("transcribe")
         .arg(&audio)
@@ -532,7 +543,7 @@ fn e2e_transcription_on_the_gpu() {
     fs::copy(fixture("speech.wav"), &audio).unwrap();
     let out_dir = tmp.path().join("out");
 
-    let output = Command::new(bin())
+    let output = polyscribe_cmd()
         .args(["-vv", "--no-interaction", "--no-progress"])
         .arg("transcribe")
         .arg(&audio)
@@ -627,7 +638,7 @@ exit 23
         fs::set_permissions(&voxtral, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    let output = Command::new(bin())
+    let output = polyscribe_cmd()
         .args([
             "--no-interaction",
             "--no-progress",
@@ -695,7 +706,7 @@ exit 23
         "temporary audio must be cleaned up"
     );
 
-    let audio_only = Command::new(bin())
+    let audio_only = polyscribe_cmd()
         .args([
             "--no-interaction",
             "--no-progress",

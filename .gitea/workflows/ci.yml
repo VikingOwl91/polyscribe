@@ -30,6 +30,16 @@ jobs:
       - name: Build
         run: cargo build --workspace --all-targets --locked
 
+      - name: Prepare safe TMPDIR
+        run: |
+          set -euo pipefail
+          ci_tmp="${HOME}/.polyscribe-ci-tmp"
+          mkdir -p "$ci_tmp"
+          chmod go-w "$HOME" || true
+          chmod 0700 "$ci_tmp"
+          stat -c '%u:%g %a %n' / /tmp "$HOME" "$ci_tmp" || true
+          echo "TMPDIR=$ci_tmp" >> "$GITHUB_ENV"
+
       - name: Test
         run: cargo test --workspace --locked
 
@@ -96,6 +106,16 @@ jobs:
             mv "$model_path.part" "$model_path"
             echo "$MODEL_SHA256  $model_path" | sha256sum -c -
           fi
+
+      - name: Prepare safe TMPDIR
+        run: |
+          set -euo pipefail
+          ci_tmp="${HOME}/.polyscribe-ci-tmp"
+          mkdir -p "$ci_tmp"
+          chmod go-w "$HOME" || true
+          chmod 0700 "$ci_tmp"
+          stat -c '%u:%g %a %n' / /tmp "$HOME" "$ci_tmp" || true
+          echo "TMPDIR=$ci_tmp" >> "$GITHUB_ENV"
 
       - name: Run transcription e2e test
         run: |

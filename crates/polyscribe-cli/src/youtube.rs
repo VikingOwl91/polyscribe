@@ -986,9 +986,7 @@ fn transcribe_with_whisper_fallback(
             whisper()
         }
         Err(voxtral_error) => {
-            polyscribe_core::ilog!(
-                "Local Voxtral wrapper failed ({voxtral_error}); trying local Whisper once."
-            );
+            polyscribe_core::ilog!("Voxtral failed ({voxtral_error}); trying local Whisper once.");
             whisper().map_err(|whisper_error| {
                 let kind = failure_kind(&whisper_error).unwrap_or(YouTubeErrorKind::Whisper);
                 youtube_error(
