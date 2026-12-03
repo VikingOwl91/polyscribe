@@ -12,9 +12,6 @@ use chrono::Local;
 use std::env;
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
-use libc::{O_WRONLY, close, dup, dup2, open};
-
 static QUIET: AtomicBool = AtomicBool::new(false);
 static NO_INTERACTION: AtomicBool = AtomicBool::new(false);
 static VERBOSE: AtomicU8 = AtomicU8::new(0);
@@ -53,91 +50,19 @@ pub fn stdin_is_tty() -> bool {
     std::io::stdin().is_terminal()
 }
 
-pub struct StderrSilencer {
-    #[cfg(unix)]
-    old_stderr_fd: i32,
-    #[cfg(unix)]
-    devnull_fd: i32,
-    active: bool,
-}
-
-impl StderrSilencer {
-    pub fn activate() -> Self {
-        #[cfg(unix)]
-        unsafe {
-            let old_fd = dup(2);
-            if old_fd < 0 {
-                return Self {
-                    active: false,
-                    old_stderr_fd: -1,
-                    devnull_fd: -1,
-                };
-            }
-            let devnull_cstr = std::ffi::CString::new("/dev/null").unwrap();
-            let devnull_fd = open(devnull_cstr.as_ptr(), O_WRONLY);
-            if devnull_fd < 0 {
-                let _ = close(old_fd);
-                return Self {
-                    active: false,
-                    old_stderr_fd: -1,
-                    devnull_fd: -1,
-                };
-            }
-            if dup2(devnull_fd, 2) < 0 {
-                let _ = close(devnull_fd);
-                let _ = close(old_fd);
-                return Self {
-                    active: false,
-                    old_stderr_fd: -1,
-                    devnull_fd: -1,
-                };
-            }
-            Self {
-                active: true,
-                old_stderr_fd: old_fd,
-                devnull_fd,
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            Self { active: false }
-        }
-    }
-}
-
-impl Drop for StderrSilencer {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        #[cfg(unix)]
-        unsafe {
-            let _ = dup2(self.old_stderr_fd, 2);
-            let _ = close(self.old_stderr_fd);
-            let _ = close(self.devnull_fd);
-        }
-    }
-}
-
-/// Run a closure while temporarily suppressing stderr on Unix.
-/// Noisy native (whisper/ggml) logs are silenced unless super-verbose (-vv)
-/// is enabled. The guard restores stderr even if the closure panics.
+/// Redirect native (whisper.cpp/ggml) logs to whisper-rs's thread-safe
+/// no-op hooks unless super-verbose (-vv) is enabled.
+///
+/// The hooks are `Once`-guarded inside `whisper-rs`, so no global fd 2
+/// redirection or environment mutation is needed.
 pub fn with_suppressed_stderr<F, T>(f: F) -> T
 where
     F: FnOnce() -> T,
 {
     if verbose_level() < 2 {
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = StderrSilencer::activate();
-            f()
-        }));
-        match res {
-            Ok(v) => v,
-            Err(p) => std::panic::resume_unwind(p),
-        }
-    } else {
-        f()
+        whisper_rs::install_logging_hooks();
     }
+    f()
 }
 
 #[macro_export]

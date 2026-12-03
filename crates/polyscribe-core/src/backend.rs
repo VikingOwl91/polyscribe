@@ -548,21 +548,6 @@ fn transcribe_with_whisper_rs(
         ).into());
     }
 
-    // At -vv expose the native whisper/ggml diagnostics and keep progress
-    // quiet; otherwise both stay silent to keep the terminal readable.
-    if crate::verbose_level() < 2 {
-        // These env vars are recognized by ggml/whisper in many builds; harmless if unknown.
-        unsafe {
-            std::env::set_var("GGML_LOG_LEVEL", "0");
-            std::env::set_var("WHISPER_PRINT_PROGRESS", "0");
-        }
-    } else {
-        unsafe {
-            std::env::set_var("GGML_LOG_LEVEL", "1");
-            std::env::set_var("WHISPER_PRINT_PROGRESS", "0");
-        }
-    }
-
     // The model is loaded once per invocation; every input file gets its own
     // inference state. The state is created with the native libraries quiet,
     // the same way the model load is.
@@ -702,15 +687,6 @@ pub fn transcribe_stream(
         (Language::Auto, true) => Language::Explicit("en".to_string()),
         (language, _) => language,
     };
-
-    // Try to reduce native library logging via environment variables when not super-verbose.
-    if crate::verbose_level() < 2 {
-        // These env vars are recognized by ggml/whisper in many builds; harmless if unknown.
-        unsafe {
-            std::env::set_var("GGML_LOG_LEVEL", "0");
-            std::env::set_var("WHISPER_PRINT_PROGRESS", "0");
-        }
-    }
 
     session.ensure_context(backend)?;
     let mut state = crate::with_suppressed_stderr(|| {
