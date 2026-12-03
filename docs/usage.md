@@ -124,6 +124,7 @@ polyscribe youtube [OPTIONS] <URL>
 | `--engine <ENGINE>` | `whisper` | Transcription engine: `whisper` (local: the optional `POLYSCRIBE_VOXTRAL` wrapper, then local Whisper), `voxtral-cloud` (Mistral cloud API, uploads the downloaded audio, no fallback), or `auto` (cloud only when the `mistral_token` file is configured, with a local fallback on cloud errors; else local). See [Engines and cloud upload](#engines-and-cloud-upload). |
 | `--voxtral-model <ID>` | engine default | Model id for `voxtral-cloud`. Default: `voxtral-mini-transcribe-3`. |
 | `--yes` | off | Acknowledge that `voxtral-cloud` uploads audio to Mistral and suppress the one-time warning. `POLYSCRIBE_CLOUD_OK=1` does the same. |
+| `--gpu-backend <GPU_BACKEND>` | `auto` | Choose `auto`, `cpu`, `cuda`, or `hip` for local Whisper fallback/transcription. |
 
 Supported URLs use HTTPS YouTube forms such as `youtube.com/watch`, `youtu.be`, `youtube.com/embed`, and `youtube.com/shorts`.
 
@@ -333,7 +334,20 @@ An English-only model can only be used with English. A multilingual model can us
 
 ## Configuration and environment
 
+Optional defaults can be stored in `~/.config/polyscribe/config.toml` (or at the path in `POLYSCRIBE_CONFIG`). Precedence is `CLI flags > env vars > config.toml > built-in defaults`:
+
+```toml
+engine = "auto"          # "whisper" | "voxtral-cloud" | "auto"
+gpu_backend = "auto"     # "auto" | "cpu" | "cuda" | "hip"
+language = "de"
+voxtral_model = "voxtral-mini-transcribe-3"
+```
+
+`models_dir` and `plugins_dir` are also supported (`POLYSCRIBE_MODELS_DIR` overrides `models_dir`).
+
 | Variable | Purpose and default |
+|---|---|
+| `POLYSCRIBE_CONFIG` | Override the `config.toml` file path. |
 |---|---|
 | `POLYSCRIBE_MODELS_DIR` | Override the directory searched for transcription models. |
 | `WHISPER_MODEL` | Select one exact local Whisper model file. |

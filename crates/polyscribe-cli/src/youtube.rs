@@ -212,6 +212,7 @@ pub fn run(
     engine: Engine,
     voxtral_model: Option<String>,
     yes: bool,
+    gpu_backend: crate::cli::GpuBackend,
 ) -> Result<()> {
     let yt_url = validate_youtube_url(&url)
         .map_err(|error| youtube_error(YouTubeErrorKind::InvalidUrl, error.to_string()))?;
@@ -333,6 +334,7 @@ pub fn run(
         &voxtral_config,
         resolved_engine,
         voxtral_model,
+        gpu_backend,
     )?;
     write_transcript(
         &source_url,
@@ -777,6 +779,7 @@ fn transcribe_audio(
     voxtral_config: &VoxtralConfigSnapshot,
     engine: ResolvedEngine,
     voxtral_model: Option<String>,
+    gpu_backend: crate::cli::GpuBackend,
 ) -> Result<CacheRecord> {
     let audio_path = download_audio(context, url)?;
     polyscribe_core::ilog!("YouTube audio downloaded; starting transcription...");
@@ -795,7 +798,7 @@ fn transcribe_audio(
                         &polyscribe_core::stream::CancellationToken::new(),
                     )
                 },
-                || transcribe_whisper(&audio_path, language),
+                || transcribe_whisper(&audio_path, language, gpu_backend),
             )
         },
     )?;
@@ -975,16 +978,17 @@ fn transcribe_with_whisper_fallback(
             },
             transcript.cues,
         )),
+        Err(crate::youtube_voxtral::VoxtralError::NotConfigured) => {
+            polyscribe_core::dlog!(
+                1,
+                "Local POLYSCRIBE_VOXTRAL wrapper is not set; using local Whisper."
+            );
+            whisper()
+        }
         Err(voxtral_error) => {
-            let reason = if matches!(
-                voxtral_error,
-                crate::youtube_voxtral::VoxtralError::NotConfigured
-            ) {
-                "Voxtral is not configured".to_string()
-            } else {
-                format!("Voxtral failed ({voxtral_error})")
-            };
-            polyscribe_core::ilog!("{reason}; trying local Whisper once.");
+            polyscribe_core::ilog!(
+                "Local Voxtral wrapper failed ({voxtral_error}); trying local Whisper once."
+            );
             whisper().map_err(|whisper_error| {
                 let kind = failure_kind(&whisper_error).unwrap_or(YouTubeErrorKind::Whisper);
                 youtube_error(
@@ -1001,6 +1005,7 @@ fn transcribe_with_whisper_fallback(
 fn transcribe_whisper(
     audio_path: &Path,
     language: Option<&str>,
+    gpu_backend: crate::cli::GpuBackend,
 ) -> Result<(SourceIdentity, Vec<CaptionCue>)> {
     polyscribe_core::ilog!("Locating Whisper model...");
     let model_path = find_model_file().map_err(|error| {
@@ -1015,8 +1020,9 @@ fn transcribe_whisper(
             format!("could not inspect the local Whisper model: {error:#}"),
         )
     })?;
-    let selection = select_backend(BackendKind::Auto, polyscribe_core::verbose_level() > 0)
-        .map_err(|error| {
+    let requested = BackendKind::from(gpu_backend);
+    let selection =
+        select_backend(requested, polyscribe_core::verbose_level() > 0).map_err(|error| {
             youtube_error(
                 YouTubeErrorKind::Whisper,
                 format!("select local Whisper backend: {error:#}"),
@@ -1024,7 +1030,10 @@ fn transcribe_whisper(
         })?;
     let backend = selection.chosen;
     polyscribe_core::ilog!("Using {:?} backend.", backend);
-    if backend == BackendKind::Cpu && selection.compiled.is_empty() {
+    if matches!(requested, BackendKind::Auto)
+        && backend == BackendKind::Cpu
+        && selection.compiled.is_empty()
+    {
         polyscribe_core::ilog!(
             "No GPU backend is compiled into this binary; using the CPU backend. Build with --features gpu-hip for AMD ROCm or --features gpu-cuda for NVIDIA."
         );
@@ -1690,6 +1699,7 @@ mod tests {
             Engine::Whisper,
             None,
             false,
+            crate::cli::GpuBackend::Auto,
         )
         .unwrap_err()
         .to_string();

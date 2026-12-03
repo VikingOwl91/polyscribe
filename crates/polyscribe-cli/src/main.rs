@@ -127,19 +127,30 @@ fn main() -> Result<()> {
             gpu_backend,
             gpu_layers,
             inputs,
-        } => transcribe::run(transcribe::TranscribeArgs {
-            output,
-            merge,
-            merge_and_separate,
-            language,
-            set_speaker_names,
-            engine,
-            voxtral_model,
-            yes,
-            gpu_backend,
-            gpu_layers,
-            inputs,
-        }),
+        } => {
+            let config = polyscribe_core::config::ConfigService::load()?;
+            let engine = engine
+                .or_else(|| config.engine.map(cli::Engine::from))
+                .unwrap_or(cli::DEFAULT_ENGINE);
+            let gpu_backend = gpu_backend
+                .or_else(|| config.gpu_backend.map(cli::GpuBackend::from))
+                .unwrap_or(cli::GpuBackend::Auto);
+            let language = language.or(config.language);
+            let voxtral_model = voxtral_model.or(config.voxtral_model);
+            transcribe::run(transcribe::TranscribeArgs {
+                output,
+                merge,
+                merge_and_separate,
+                language,
+                set_speaker_names,
+                engine,
+                voxtral_model,
+                yes,
+                gpu_backend,
+                gpu_layers,
+                inputs,
+            })
+        }
 
         Commands::Record {
             model,
@@ -148,15 +159,22 @@ fn main() -> Result<()> {
             window,
             output,
             gpu_backend,
-        } => record::run(record::RecordArgs {
-            model,
-            language,
-            device,
-            window,
-            output,
-            gpu_backend,
-            json: matches!(output_mode, OutputMode::Json),
-        }),
+        } => {
+            let config = polyscribe_core::config::ConfigService::load()?;
+            let gpu_backend = gpu_backend
+                .or_else(|| config.gpu_backend.map(cli::GpuBackend::from))
+                .unwrap_or(cli::GpuBackend::Auto);
+            let language = language.or(config.language);
+            record::run(record::RecordArgs {
+                model,
+                language,
+                device,
+                window,
+                output,
+                gpu_backend,
+                json: matches!(output_mode, OutputMode::Json),
+            })
+        }
 
         Commands::Models { cmd } => {
             // predictable exit codes
@@ -706,21 +724,34 @@ fn main() -> Result<()> {
             engine,
             voxtral_model,
             yes,
-        } => youtube::run(
-            url,
-            language,
-            format,
-            output,
-            prefer_manual,
-            refresh,
-            cookies,
-            no_cookies,
-            captions_only,
-            audio_only,
-            no_frontmatter,
-            engine,
-            voxtral_model,
-            yes,
-        ),
+            gpu_backend,
+        } => {
+            let config = polyscribe_core::config::ConfigService::load()?;
+            let engine = engine
+                .or_else(|| config.engine.map(cli::Engine::from))
+                .unwrap_or(cli::DEFAULT_ENGINE);
+            let gpu_backend = gpu_backend
+                .or_else(|| config.gpu_backend.map(cli::GpuBackend::from))
+                .unwrap_or(cli::GpuBackend::Auto);
+            let language = language.or(config.language);
+            let voxtral_model = voxtral_model.or(config.voxtral_model);
+            youtube::run(
+                url,
+                language,
+                format,
+                output,
+                prefer_manual,
+                refresh,
+                cookies,
+                no_cookies,
+                captions_only,
+                audio_only,
+                no_frontmatter,
+                engine,
+                voxtral_model,
+                yes,
+                gpu_backend,
+            )
+        }
     }
 }

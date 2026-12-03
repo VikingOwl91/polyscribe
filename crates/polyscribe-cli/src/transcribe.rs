@@ -141,7 +141,9 @@ pub fn run(args: TranscribeArgs) -> Result<()> {
             Box::new(CloudVoxtralBackend::new(model)?)
         }
         ResolvedEngine::AutoCloud => {
-            polyscribe_core::voxtral_cloud::warn_auto_cloud_once();
+            if any_audio {
+                polyscribe_core::voxtral_cloud::warn_auto_cloud_once();
+            }
             let model = args
                 .voxtral_model
                 .clone()

@@ -2,12 +2,34 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum GpuBackend {
     Auto,
     Cpu,
     Cuda,
     Hip,
+}
+
+impl From<polyscribe_core::config::ConfigGpuBackend> for GpuBackend {
+    fn from(value: polyscribe_core::config::ConfigGpuBackend) -> Self {
+        match value {
+            polyscribe_core::config::ConfigGpuBackend::Auto => Self::Auto,
+            polyscribe_core::config::ConfigGpuBackend::Cpu => Self::Cpu,
+            polyscribe_core::config::ConfigGpuBackend::Cuda => Self::Cuda,
+            polyscribe_core::config::ConfigGpuBackend::Hip => Self::Hip,
+        }
+    }
+}
+
+impl From<GpuBackend> for polyscribe_core::backend::BackendKind {
+    fn from(value: GpuBackend) -> Self {
+        match value {
+            GpuBackend::Auto => Self::Auto,
+            GpuBackend::Cpu => Self::Cpu,
+            GpuBackend::Cuda => Self::Cuda,
+            GpuBackend::Hip => Self::Hip,
+        }
+    }
 }
 
 /// The transcription engine. `whisper` is the local default; the `voxtral-*`
@@ -30,6 +52,16 @@ pub const DEFAULT_ENGINE: Engine = Engine::Whisper;
 impl Default for Engine {
     fn default() -> Self {
         DEFAULT_ENGINE
+    }
+}
+
+impl From<polyscribe_core::config::ConfigEngine> for Engine {
+    fn from(value: polyscribe_core::config::ConfigEngine) -> Self {
+        match value {
+            polyscribe_core::config::ConfigEngine::Whisper => Self::Whisper,
+            polyscribe_core::config::ConfigEngine::VoxtralCloud => Self::VoxtralCloud,
+            polyscribe_core::config::ConfigEngine::Auto => Self::Auto,
+        }
     }
 }
 
@@ -100,8 +132,9 @@ pub enum Commands {
         /// cloud API, uploads the audio, needs a Mistral API key), or auto
         /// (voxtral-cloud only when the mistral_token file is configured,
         /// else local whisper; cloud failures fall back to local whisper).
-        #[arg(long, value_enum, default_value_t = DEFAULT_ENGINE)]
-        engine: Engine,
+        /// Defaults to config.toml `engine` or `whisper`.
+        #[arg(long, value_enum)]
+        engine: Option<Engine>,
 
         /// Voxtral model id for voxtral-cloud (default:
         /// voxtral-mini-transcribe-3).
@@ -115,9 +148,10 @@ pub enum Commands {
 
         /// Transcription backend among those compiled in (auto|cpu|cuda|hip).
         /// GPU backends require a build with the matching cargo feature
-        /// (gpu-cuda, gpu-hip). Default: auto. Only used with --engine whisper.
-        #[arg(long, value_enum, default_value_t = GpuBackend::Auto)]
-        gpu_backend: GpuBackend,
+        /// (gpu-cuda, gpu-hip). Defaults to config.toml `gpu_backend` or `auto`.
+        /// Only used with --engine whisper.
+        #[arg(long, value_enum)]
+        gpu_backend: Option<GpuBackend>,
 
         /// Reserved for future GPU layer offload control; currently unused.
         #[arg(long, default_value_t = 0, hide = true)]
@@ -157,9 +191,9 @@ pub enum Commands {
 
         /// Transcription backend among those compiled in (auto|cpu|cuda|hip).
         /// GPU backends require a build with the matching cargo feature
-        /// (gpu-cuda, gpu-hip). Default: auto.
-        #[arg(long, value_enum, default_value_t = GpuBackend::Auto)]
-        gpu_backend: GpuBackend,
+        /// (gpu-cuda, gpu-hip). Defaults to config.toml `gpu_backend` or `auto`.
+        #[arg(long, value_enum)]
+        gpu_backend: Option<GpuBackend>,
     },
 
     /// Manage Whisper GGUF models (Hugging Face)
@@ -235,9 +269,9 @@ pub enum Commands {
         /// uploads the downloaded audio, needs a Mistral API key, no fallback),
         /// or auto (voxtral-cloud only when the mistral_token file is
         /// configured, with a local fallback on cloud errors; else the local
-        /// path directly).
-        #[arg(long, value_enum, default_value_t = DEFAULT_ENGINE)]
-        engine: Engine,
+        /// path directly). Defaults to config.toml `engine` or `whisper`.
+        #[arg(long, value_enum)]
+        engine: Option<Engine>,
 
         /// Voxtral model id for voxtral-cloud (default:
         /// voxtral-mini-transcribe-3).
@@ -248,6 +282,12 @@ pub enum Commands {
         /// suppresses the one-time warning (or set POLYSCRIBE_CLOUD_OK=1).
         #[arg(long, default_value_t = false)]
         yes: bool,
+
+        /// Transcription backend among those compiled in (auto|cpu|cuda|hip).
+        /// GPU backends require a build with the matching cargo feature
+        /// (gpu-cuda, gpu-hip). Defaults to config.toml `gpu_backend` or `auto`.
+        #[arg(long, value_enum)]
+        gpu_backend: Option<GpuBackend>,
     },
 }
 
@@ -344,7 +384,7 @@ mod tests {
 
     #[test]
     fn test_gpu_backend_values() {
-        // Default is auto
+        // Unspecified on CLI falls back to config.toml or Auto at dispatch time
         let cli = Cli::try_parse_from(["polyscribe", "transcribe", "a.json"]).unwrap();
         let Commands::Transcribe {
             gpu_backend,
@@ -354,10 +394,8 @@ mod tests {
         else {
             panic!("expected transcribe command");
         };
-        assert!(matches!(gpu_backend, GpuBackend::Auto));
-        // The default engine is the one named by DEFAULT_ENGINE (whisper today)
-        assert!(engine == DEFAULT_ENGINE);
-        assert!(matches!(engine, Engine::Whisper));
+        assert!(gpu_backend.is_none());
+        assert!(engine.is_none());
         // Supported values parse
         for value in ["auto", "cpu", "cuda", "hip"] {
             Cli::try_parse_from(["polyscribe", "transcribe", "--gpu-backend", value, "a.json"])
@@ -405,9 +443,9 @@ mod tests {
             assert!(voxtral_model.as_deref() == Some("some-model"));
             assert!(yes);
             match value {
-                "whisper" => assert!(matches!(engine, Engine::Whisper)),
-                "voxtral-cloud" => assert!(matches!(engine, Engine::VoxtralCloud)),
-                "auto" => assert!(matches!(engine, Engine::Auto)),
+                "whisper" => assert_eq!(engine, Some(Engine::Whisper)),
+                "voxtral-cloud" => assert_eq!(engine, Some(Engine::VoxtralCloud)),
+                "auto" => assert_eq!(engine, Some(Engine::Auto)),
                 _ => unreachable!(),
             }
         }
@@ -477,7 +515,7 @@ mod tests {
         assert!(device.is_none());
         assert!(window.is_none());
         assert!(output.is_none());
-        assert!(matches!(gpu_backend, GpuBackend::Auto));
+        assert!(gpu_backend.is_none());
 
         // The flags of the command.
         Cli::try_parse_from([
@@ -542,20 +580,22 @@ mod tests {
     #[test]
     fn youtube_engine_options_parse_with_shared_default() {
         let url = "https://youtu.be/dQw4w9WgXcQ";
-        // Default: same DEFAULT_ENGINE as transcribe, no model, no --yes.
+        // Unspecified on CLI falls back to config.toml or DEFAULT_ENGINE / Auto.
         let cli = Cli::try_parse_from(["polyscribe", "youtube", url]).unwrap();
         let Commands::YouTube {
             engine,
             voxtral_model,
             yes,
+            gpu_backend,
             ..
         } = cli.command
         else {
             panic!("expected youtube command");
         };
-        assert_eq!(engine, DEFAULT_ENGINE);
+        assert!(engine.is_none());
         assert!(voxtral_model.is_none());
         assert!(!yes);
+        assert!(gpu_backend.is_none());
         // All engine values parse, with model and --yes.
         for value in ["whisper", "voxtral-cloud", "auto"] {
             let cli = Cli::try_parse_from([
@@ -581,12 +621,18 @@ mod tests {
             assert!(voxtral_model.as_deref() == Some("some-model"));
             assert!(yes);
             match value {
-                "whisper" => assert!(matches!(engine, Engine::Whisper)),
-                "voxtral-cloud" => assert!(matches!(engine, Engine::VoxtralCloud)),
-                "auto" => assert!(matches!(engine, Engine::Auto)),
+                "whisper" => assert_eq!(engine, Some(Engine::Whisper)),
+                "voxtral-cloud" => assert_eq!(engine, Some(Engine::VoxtralCloud)),
+                "auto" => assert_eq!(engine, Some(Engine::Auto)),
                 _ => unreachable!(),
             }
         }
+        let cli =
+            Cli::try_parse_from(["polyscribe", "youtube", url, "--gpu-backend", "cpu"]).unwrap();
+        let Commands::YouTube { gpu_backend, .. } = cli.command else {
+            panic!("expected youtube command");
+        };
+        assert_eq!(gpu_backend, Some(GpuBackend::Cpu));
         let err = Cli::try_parse_from(["polyscribe", "youtube", url, "--engine", "gpt"])
             .expect_err("unknown engine must be rejected");
         let msg = err.to_string();

@@ -43,16 +43,26 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+fn polyscribe_cmd() -> Command {
+    let mut cmd = Command::new(bin());
+    // Ignore host ~/.config/polyscribe/config.toml so user settings do not alter test defaults.
+    cmd.env(
+        "POLYSCRIBE_CONFIG",
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/.absent-config.toml"),
+    );
+    cmd
+}
+
 /// Run `polyscribe transcribe` with arguments and capture output.
 fn run_transcribe(args: &[&OsStr]) -> std::process::Output {
-    let mut cmd = Command::new(bin());
+    let mut cmd = polyscribe_cmd();
     cmd.arg("transcribe").args(args);
     cmd.output().expect("failed to spawn polyscribe")
 }
 
 /// Run `polyscribe` with global flags before the subcommand.
 fn run_with_globals(globals: &[&OsStr], args: &[&OsStr]) -> std::process::Output {
-    let mut cmd = Command::new(bin());
+    let mut cmd = polyscribe_cmd();
     cmd.args(globals).arg("transcribe").args(args);
     cmd.output().expect("failed to spawn polyscribe")
 }

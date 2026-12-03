@@ -24,6 +24,10 @@ fn fixture(name: &str) -> PathBuf {
 
 fn run_with_backend(backend: &str) -> Output {
     Command::new(bin())
+        .env(
+            "POLYSCRIBE_CONFIG",
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/.absent-config.toml"),
+        )
         .args(["--no-interaction", "transcribe"])
         .arg(fixture("sample.mp3"))
         .args(["--language", "en"])
