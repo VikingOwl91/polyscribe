@@ -319,7 +319,7 @@ impl<C: HttpClient + 'static> ModelManager<C> {
             }
             hasher.update(&buf[..n]);
         }
-        Ok(format!("{:x}", hasher.finalize()))
+        Ok(hex::encode(hasher.finalize()))
     }
 
     pub fn ls(&self) -> Result<Vec<ModelRecord>> {

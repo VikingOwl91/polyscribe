@@ -17,32 +17,32 @@ rust-version = "1.88"
 
 # Optional: Keep dependency versions consistent across members
 [workspace.dependencies]
-thiserror = "1.0.69"
+thiserror = "2"
 serde = { version = "1.0.219", features = ["derive"] }
 anyhow = "1.0.99"
 libc = "0.2.175"
-toml = "0.8.23"
+toml = "1"
 serde_json = "1.0.142"
 chrono = { version = "0.4.41", features = ["serde"] }
-sha2 = "0.10.9"
-which = "6.0.3"
+sha2 = "0.11"
+which = "8"
 tokio = { version = "1.47.1", features = ["rt-multi-thread", "macros"] }
 clap = { version = "4.5.44", features = ["derive"] }
-directories = "5.0.1"
+directories = "6"
 # Versioned crates.io release (not an unpinned git rev) keeps builds
 # reproducible via Cargo.lock checksums.
 whisper-rs = "0.16"
-cliclack = "0.3.6"
+cliclack = "0.5"
 clap_complete = "4.5.57"
-clap_mangen = "0.2.29"
+clap_mangen = "0.3"
 
 # Additional shared deps used across members
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-# rustls-tls instead of the default native-tls: pure-Rust TLS with bundled
-# Mozilla roots, so building does not require system OpenSSL.
-reqwest = { version = "0.12.7", default-features = false, features = [
+# rustls instead of native-tls: uses OS root certificates
+# (`rustls-platform-verifier`) with no system OpenSSL dependency.
+reqwest = { version = "0.13", default-features = false, features = [
     "blocking",
-    "rustls-tls",
+    "rustls",
     "gzip",
     "json",
     "charset",

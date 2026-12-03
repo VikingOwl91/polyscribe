@@ -477,7 +477,7 @@ fn validate_source_identity(source: &SourceIdentity) -> Result<()> {
 fn digest_json(value: &impl Serialize) -> Result<String> {
     let serialized = serde_json::to_vec(value).context("serialize YouTube cache identity")?;
     let digest = Sha256::digest(serialized);
-    Ok(format!("{digest:x}"))
+    Ok(hex::encode(digest))
 }
 
 fn is_sha256(value: &str) -> bool {
@@ -770,7 +770,7 @@ mod tests {
         );
         assert_eq!(
             digest_json(&current).unwrap(),
-            format!("{:x}", Sha256::digest(serialized.as_bytes()))
+            hex::encode(Sha256::digest(serialized.as_bytes()))
         );
     }
 

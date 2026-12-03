@@ -179,6 +179,7 @@ fn youtube_command(
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_DATA_HOME", root.join("data"))
         .env("TMPDIR", temp)
+        .env_remove("POLYSCRIBE_CONFIG")
         .env_remove("POLYSCRIBE_VOXTRAL")
         .env_remove("POLYSCRIBE_MODELS_DIR")
         .env_remove("WHISPER_MODEL")
@@ -638,7 +639,7 @@ fn authenticated_cache_invalidates_for_cookie_file_changes_and_refresh() {
         assert!(!text.contains("synthetic-default-cookie"));
         assert!(!text.contains("synthetic-changed-cookie"));
         assert!(!text.contains(original.to_str().unwrap()));
-        assert!(!text.contains(&format!("{:x}", sha2::Sha256::digest(&original_bytes))));
+        assert!(!text.contains(&hex::encode(sha2::Sha256::digest(&original_bytes))));
         assert_eq!(
             std::fs::metadata(entry.path())
                 .unwrap()
@@ -1354,16 +1355,12 @@ fn unconfigured_voxtral_tries_whisper_after_downloading_audio() {
     assert!(result.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(
-        stderr.contains("Voxtral is not configured"),
-        "stderr: {stderr}"
+        !stderr.contains("Voxtral is not configured"),
+        "stderr should not print misleading Voxtral message: {stderr}"
     );
     assert!(
-        stderr.contains("trying local Whisper once"),
-        "stderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("local Whisper fallback failed"),
-        "stderr: {stderr}"
+        !stderr.contains("local Whisper fallback failed"),
+        "stderr should not wrap whisper failure as Voxtral fallback: {stderr}"
     );
     assert!(
         stderr.contains("no local Whisper model is available"),
@@ -1950,4 +1947,51 @@ fn canonical_output_name_is_fs_safe_for_hostile_metadata() {
     assert!(!name.contains(".."), "{name}");
     assert!(!name.chars().any(|c| c.is_control()), "{name}");
     assert!(name.len() <= 200, "{name}");
+}
+
+#[test]
+fn config_toml_sets_defaults_and_cli_overrides_them() {
+    let root = tempfile::tempdir().unwrap();
+    let (downloader, _) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
+    let config_path = root.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        "engine = \"voxtral-cloud\"\ngpu_backend = \"cpu\"\n",
+    )
+    .unwrap();
+
+    // Without CLI override, config.toml selects voxtral-cloud (which fails without a token).
+    let mut cmd = youtube_command(root.path(), &downloader, URL, &["--language", "en"], None);
+    cmd.env("POLYSCRIBE_CONFIG", &config_path);
+    let from_cfg = cmd.output().expect("launch polyscribe");
+    assert!(!from_cfg.status.success());
+    let stderr_cfg = String::from_utf8_lossy(&from_cfg.stderr);
+    assert!(
+        stderr_cfg.contains("Mistral cloud"),
+        "expected voxtral-cloud from config.toml, got: {stderr_cfg}"
+    );
+
+    // Explicit --engine whisper overrides config.toml and hits the local whisper path.
+    let mut cmd_override = youtube_command(
+        root.path(),
+        &downloader,
+        URL,
+        &[
+            "--language",
+            "en",
+            "--engine",
+            "whisper",
+            "--gpu-backend",
+            "cpu",
+        ],
+        None,
+    );
+    cmd_override.env("POLYSCRIBE_CONFIG", &config_path);
+    let overridden = cmd_override.output().expect("launch polyscribe");
+    assert!(!overridden.status.success());
+    let stderr_overridden = String::from_utf8_lossy(&overridden.stderr);
+    assert!(
+        stderr_overridden.contains("no local Whisper model is available"),
+        "expected CLI --engine whisper to override config.toml, got: {stderr_overridden}"
+    );
 }
