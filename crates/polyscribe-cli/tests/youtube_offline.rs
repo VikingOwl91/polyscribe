@@ -18,6 +18,12 @@ const METADATA_HOSTILE: &str = r#"{"id":"dQw4w9WgXcQ","title":"A: \"quoted\" \\ 
 const METADATA_HOSTILE_NAME: &str = r#"{"id":"dQw4w9WgXcQ","title":"../etc/passwd\n💣","channel":"../../x","upload_date":"20240101"}"#;
 const VOXTRAL_RESPONSE: &str = r#"{"protocol_version":1,"engine":"voxtral","model":"fake-model","language":"en","cues":[{"start_ms":0,"end_ms":1200,"text":"hello"}]}"#;
 
+fn private_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    builder.tempdir().unwrap()
+}
+
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_polyscribe")
 }
@@ -168,6 +174,7 @@ fn youtube_command(
 ) -> Command {
     let temp = root.join("tmp");
     std::fs::create_dir_all(&temp).unwrap();
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut command = Command::new(bin());
     command
         .args(["youtube", url])
@@ -248,7 +255,7 @@ fn assert_no_caption_arguments(calls: &[ProcessCall]) {
 
 #[test]
 fn cookies_use_a_private_mutable_snapshot_and_a_separate_transcript_cache() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (base, downloader_log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let (voxtral, voxtral_log) = fake_voxtral(root.path(), true);
     let original = root.path().join("original cookies.txt");
@@ -328,10 +335,20 @@ exec {base} "$@"
     assert_eq!(log_records(&voxtral_log).len(), 2);
 }
 
+fn create_private_tree(root: &Path, relative: &Path) -> PathBuf {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        if !current.exists() {
+            std::fs::create_dir(&current).unwrap();
+        }
+        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    current
+}
+
 fn install_default_cookies(root: &Path) -> PathBuf {
-    let directory = root.join("config/polyscribe/youtube");
-    std::fs::create_dir_all(&directory).unwrap();
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = create_private_tree(root, Path::new("config/polyscribe/youtube"));
     let path = directory.join("cookies.txt");
     std::fs::write(
         &path,
@@ -344,7 +361,7 @@ fn install_default_cookies(root: &Path) -> PathBuf {
 
 #[test]
 fn default_cookies_are_discovered_before_cache_lookup_and_can_be_disabled() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let (voxtral, voxtral_log) = fake_voxtral(root.path(), true);
     let anonymous = run_with_voxtral(root.path(), &downloader, &[], Some(&voxtral));
@@ -417,7 +434,7 @@ fn unsafe_default_cookies_fail_closed_but_opt_out_still_works() {
         "dangling_directory_symlink",
         "fifo",
     ] {
-        let root = tempfile::tempdir().unwrap();
+        let root = private_tempdir();
         let path = install_default_cookies(root.path());
         let directory = path.parent().unwrap();
         match case {
@@ -482,7 +499,7 @@ fn unsafe_default_cookies_fail_closed_but_opt_out_still_works() {
 
 #[test]
 fn cookie_flags_conflict_before_any_downloader_invocation() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let result = run_with_voxtral(
         root.path(),
@@ -504,7 +521,7 @@ fn missing_default_never_discovers_other_cookie_files() {
         "wrong_name",
         "cwd_only",
     ] {
-        let root = tempfile::tempdir().unwrap();
+        let root = private_tempdir();
         if case == "no_youtube" {
             std::fs::create_dir_all(root.path().join("config/polyscribe")).unwrap();
         } else if case == "no_file" || case == "wrong_name" {
@@ -542,10 +559,9 @@ fn missing_default_never_discovers_other_cookie_files() {
 
 #[test]
 fn cookie_discovery_falls_back_to_home_for_unset_or_relative_xdg_config() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let path = install_default_cookies(root.path());
-    let home_config = root.path().join(".config/polyscribe");
-    std::fs::create_dir_all(&home_config).unwrap();
+    let home_config = create_private_tree(root.path(), Path::new(".config/polyscribe"));
     std::fs::rename(path.parent().unwrap(), home_config.join("youtube")).unwrap();
     let (downloader, log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let (voxtral, _) = fake_voxtral(root.path(), true);
@@ -581,7 +597,7 @@ fn cookie_discovery_falls_back_to_home_for_unset_or_relative_xdg_config() {
 #[test]
 fn authenticated_cache_invalidates_for_cookie_file_changes_and_refresh() {
     use sha2::Digest;
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let original = install_default_cookies(root.path());
     let original_bytes = std::fs::read(&original).unwrap();
     let (downloader, log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
@@ -653,7 +669,7 @@ fn authenticated_cache_invalidates_for_cookie_file_changes_and_refresh() {
 
 #[test]
 fn invalid_cookie_files_fail_before_starting_the_downloader() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let empty = root.path().join("empty");
     std::fs::write(&empty, "").unwrap();
@@ -690,7 +706,7 @@ fn invalid_cookie_files_fail_before_starting_the_downloader() {
 #[test]
 fn cookie_snapshots_are_removed_after_downloader_failures() {
     for phase in ["metadata", "audio"] {
-        let root = tempfile::tempdir().unwrap();
+        let root = private_tempdir();
         let original = root.path().join("cookies.txt");
         let fixture = "# Netscape HTTP Cookie File\n# synthetic-private-cookie\n";
         std::fs::write(&original, fixture).unwrap();
@@ -801,7 +817,7 @@ fn voxtral_input_path(record: &[String], language: Option<&str>) -> PathBuf {
 #[test]
 fn default_and_audio_only_download_bestaudio_without_caption_requests() {
     for legacy_flag in [None, Some("--audio-only"), Some("--prefer-manual")] {
-        let root = tempfile::tempdir().unwrap();
+        let root = private_tempdir();
         let (downloader, downloader_log) =
             fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
         let (voxtral, voxtral_log) = fake_voxtral(root.path(), true);
@@ -834,7 +850,7 @@ fn default_and_audio_only_download_bestaudio_without_caption_requests() {
 
 #[test]
 fn voxtral_success_emits_json_only_and_diagnostics_on_stderr() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, downloader_log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let (voxtral, voxtral_log) = fake_voxtral(root.path(), true);
 
@@ -883,7 +899,7 @@ fn voxtral_success_emits_json_only_and_diagnostics_on_stderr() {
 
 #[test]
 fn cache_hit_reuses_transcript_across_formats_without_running_processes() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, downloader_log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let (voxtral, voxtral_log) = fake_voxtral(root.path(), true);
 
@@ -945,7 +961,7 @@ fn cache_hit_reuses_transcript_across_formats_without_running_processes() {
 
 #[test]
 fn replacing_voxtral_at_the_same_path_invalidates_its_cache_entry() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, downloader_log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let first_response = VOXTRAL_RESPONSE.replace("fake-model", "model-aa");
     let (voxtral, voxtral_log) =
@@ -989,7 +1005,7 @@ fn replacing_voxtral_at_the_same_path_invalidates_its_cache_entry() {
 
 #[test]
 fn configuration_change_during_voxtral_run_skips_cache_write() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, downloader_log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let voxtral = root.path().join("fake-voxtral");
     let replacement = root.path().join("replacement-voxtral");
@@ -1049,7 +1065,7 @@ fn configuration_change_during_voxtral_run_skips_cache_write() {
 
 #[test]
 fn restored_voxtral_symlink_change_skips_cache_write() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (base_downloader, downloader_log) =
         fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let original_response = VOXTRAL_RESPONSE.replace("fake-model", "model-aa");
@@ -1124,7 +1140,7 @@ fn restored_voxtral_symlink_change_skips_cache_write() {
 
 #[test]
 fn restored_parent_symlink_change_skips_cache_write() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (base_downloader, downloader_log) =
         fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let original_dir = root.path().join("original-bin");
@@ -1211,7 +1227,7 @@ fn cache_json_count(root: &Path) -> usize {
 
 #[test]
 fn refresh_downloads_audio_and_runs_voxtral_again() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, downloader_log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let (voxtral, voxtral_log) = fake_voxtral(root.path(), true);
 
@@ -1255,7 +1271,7 @@ fn refresh_downloads_audio_and_runs_voxtral_again() {
 
 #[test]
 fn captions_only_fails_before_any_process_invocation() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, downloader_log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let (voxtral, voxtral_log) = fake_voxtral(root.path(), true);
 
@@ -1274,7 +1290,7 @@ fn captions_only_fails_before_any_process_invocation() {
 
 #[test]
 fn audio_rate_limit_is_classified_before_voxtral_can_run() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, downloader_log) = fake_downloader(
         root.path(),
         METADATA_WITH_CAPTIONS,
@@ -1307,7 +1323,7 @@ fn audio_rate_limit_is_classified_before_voxtral_can_run() {
 
 #[test]
 fn voxtral_failure_tries_whisper_once_and_preserves_whisper_error_classification() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, downloader_log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let (voxtral, voxtral_log) = fake_voxtral(root.path(), false);
 
@@ -1347,7 +1363,7 @@ fn voxtral_failure_tries_whisper_once_and_preserves_whisper_error_classification
 
 #[test]
 fn unconfigured_voxtral_tries_whisper_after_downloading_audio() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, downloader_log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
 
     let result = run_with_voxtral(root.path(), &downloader, &["--language", "en"], None);
@@ -1376,7 +1392,7 @@ fn unconfigured_voxtral_tries_whisper_after_downloading_audio() {
 
 #[test]
 fn engine_whisper_keeps_the_wrapper_first_local_behavior() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, downloader_log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let (voxtral, voxtral_log) = fake_voxtral(root.path(), true);
 
@@ -1410,7 +1426,7 @@ fn engine_whisper_keeps_the_wrapper_first_local_behavior() {
 
 #[test]
 fn engine_voxtral_cloud_aborts_with_cloud_error_and_no_fallback() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, downloader_log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     // A configured wrapper must be ignored on the explicit cloud engine.
     let (voxtral, voxtral_log) = fake_voxtral(root.path(), true);
@@ -1447,7 +1463,7 @@ fn engine_voxtral_cloud_aborts_with_cloud_error_and_no_fallback() {
 
 #[test]
 fn engine_flag_is_part_of_the_youtube_cache_key_and_auto_without_token_file_stays_local() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, _) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let (voxtral, voxtral_log) = fake_voxtral(root.path(), true);
     let json_args = ["--language", "en", "--format", "json"];
@@ -1507,7 +1523,7 @@ fn engine_flag_is_part_of_the_youtube_cache_key_and_auto_without_token_file_stay
 
 #[test]
 fn malformed_voxtral_output_falls_back_once_to_whisper() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, downloader_log) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let (voxtral, voxtral_log) =
         fake_voxtral_for(root.path(), "fake-voxtral", true, "not protocol json");
@@ -1539,7 +1555,7 @@ fn malformed_voxtral_output_falls_back_once_to_whisper() {
 
 #[test]
 fn unexpected_metadata_video_id_is_not_echoed_to_terminal() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let metadata = r#"{"id":"\u001b[31mnot-the-requested-video","title":"Fixture"}"#;
     let (downloader, downloader_log) = fake_downloader(root.path(), metadata, None);
 
@@ -1567,7 +1583,7 @@ fn youtube_bot_challenge_is_actionable_without_echoing_downloader_stderr() {
         "Sign in to confirm you're not a bot",
     ] {
         for phase in ["metadata", "audio"] {
-            let root = tempfile::tempdir().unwrap();
+            let root = private_tempdir();
             let diagnostic = format!("ERROR: {challenge}. private-diagnostic\u{1b}[31m");
             let (downloader, _) =
                 fake_downloader(root.path(), METADATA_WITH_CAPTIONS, Some(&diagnostic));
@@ -1616,7 +1632,7 @@ fn unquote_yaml(value: &str) -> String {
 
 #[test]
 fn json_output_carries_full_video_metadata_and_transcribed_at() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, _) = fake_downloader(root.path(), METADATA_FULL, None);
     let (voxtral, _) = fake_voxtral(root.path(), true);
 
@@ -1656,7 +1672,7 @@ fn json_output_carries_full_video_metadata_and_transcribed_at() {
 
 #[test]
 fn channel_falls_back_to_uploader_and_invalid_upload_date_is_null() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, _) = fake_downloader(root.path(), METADATA_FALLBACK, None);
     let (voxtral, _) = fake_voxtral(root.path(), true);
 
@@ -1681,7 +1697,7 @@ fn channel_falls_back_to_uploader_and_invalid_upload_date_is_null() {
 
 #[test]
 fn missing_metadata_fields_are_null_not_placeholders() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, _) = fake_downloader(root.path(), METADATA_MINIMAL, None);
     let (voxtral, _) = fake_voxtral(root.path(), true);
 
@@ -1732,7 +1748,7 @@ fn missing_metadata_fields_are_null_not_placeholders() {
 
 #[test]
 fn txt_frontmatter_quotes_hostile_metadata_safely() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, _) = fake_downloader(root.path(), METADATA_HOSTILE, None);
     let (voxtral, _) = fake_voxtral(root.path(), true);
 
@@ -1785,7 +1801,7 @@ fn txt_frontmatter_quotes_hostile_metadata_safely() {
 
 #[test]
 fn no_frontmatter_omits_frontmatter_and_srt_stays_plain() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, downloader_log) = fake_downloader(root.path(), METADATA_FULL, None);
     let (voxtral, voxtral_log) = fake_voxtral(root.path(), true);
 
@@ -1831,7 +1847,7 @@ fn no_frontmatter_omits_frontmatter_and_srt_stays_plain() {
 
 #[test]
 fn cache_hit_keeps_the_original_transcribed_at() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, downloader_log) = fake_downloader(root.path(), METADATA_FULL, None);
     let (voxtral, voxtral_log) = fake_voxtral(root.path(), true);
 
@@ -1879,7 +1895,7 @@ fn cache_hit_keeps_the_original_transcribed_at() {
 
 #[test]
 fn output_directory_gets_the_canonical_file_name() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, _) = fake_downloader(root.path(), METADATA_FULL, None);
     let (voxtral, _) = fake_voxtral(root.path(), true);
     let outdir = root.path().join("out");
@@ -1915,7 +1931,7 @@ fn output_directory_gets_the_canonical_file_name() {
 
 #[test]
 fn canonical_output_name_is_fs_safe_for_hostile_metadata() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, _) = fake_downloader(root.path(), METADATA_HOSTILE_NAME, None);
     let (voxtral, _) = fake_voxtral(root.path(), true);
     let outdir = root.path().join("out");
@@ -1951,7 +1967,7 @@ fn canonical_output_name_is_fs_safe_for_hostile_metadata() {
 
 #[test]
 fn config_toml_sets_defaults_and_cli_overrides_them() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let (downloader, _) = fake_downloader(root.path(), METADATA_WITH_CAPTIONS, None);
     let config_path = root.path().join("config.toml");
     std::fs::write(

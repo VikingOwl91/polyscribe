@@ -887,9 +887,19 @@ mod tests {
             .unwrap();
     }
 
+    fn private_tempdir() -> tempfile::TempDir {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        builder.tempdir().unwrap()
+    }
+
     #[test]
     fn cache_roundtrips_and_separates_video_identity() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let cache = YoutubeCache::open_at(temp.path(), true).unwrap();
         cache.store(&record("video-one")).unwrap();
         assert!(matches!(
@@ -904,7 +914,7 @@ mod tests {
 
     #[test]
     fn cache_rejects_v3_records_that_lack_the_v4_metadata_fields() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let cache = YoutubeCache::open_at(temp.path(), true).unwrap();
         let mut record = record("video-old-shape");
         // Simulate a v3 entry: old schema version and no channel/channel_url/
@@ -946,7 +956,7 @@ mod tests {
 
     #[test]
     fn cache_request_distinguishes_raw_voxtral_path_and_file_stat() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let cache = YoutubeCache::open_at(temp.path(), true).unwrap();
         let mut cached_request = request("voxtral-identity");
         cached_request.voxtral_executable = Some(vec![b'/', b't', b'm', b'p', b'/', 0xff]);
@@ -987,7 +997,7 @@ mod tests {
     fn executable_identity_captures_regular_file() {
         use std::os::unix::fs::PermissionsExt;
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let executable = temp.path().join("voxtral");
         std::fs::write(&executable, b"binary").unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1001,7 +1011,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn executable_identity_is_stable_without_changes() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let executable = temp.path().join("voxtral");
         std::fs::write(&executable, b"binary").unwrap();
 
@@ -1017,7 +1027,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::{MetadataExt, symlink};
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let real_file = temp.path().join("voxtral");
         std::fs::write(&real_file, b"binary").unwrap();
         let target_a = temp.path().join("target-a");
@@ -1068,7 +1078,7 @@ mod tests {
     fn executable_identity_tracks_parent_symlink_with_regular_final_component() {
         use std::os::unix::fs::{MetadataExt, symlink};
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let first_dir = temp.path().join("first-dir");
         let second_dir = temp.path().join("second-dir");
         std::fs::create_dir(&first_dir).unwrap();
@@ -1121,7 +1131,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::symlink;
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let real_dir = temp.path().join("real");
         let links_dir = temp.path().join("links");
         std::fs::create_dir(&real_dir).unwrap();
@@ -1149,7 +1159,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::symlink;
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let real_file = temp.path().join("voxtral");
         std::fs::write(&real_file, b"binary").unwrap();
         let configured = temp.path().join("configured-voxtral");
@@ -1170,7 +1180,7 @@ mod tests {
     fn executable_identity_rejects_symlink_loops_and_dangling_links() {
         use std::os::unix::fs::symlink;
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let first = temp.path().join("first");
         let second = temp.path().join("second");
         symlink(&second, &first).unwrap();
@@ -1184,7 +1194,7 @@ mod tests {
 
     #[test]
     fn cache_rejects_unsafe_cues_and_source_identity_on_read_and_write() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let cache = YoutubeCache::open_at(temp.path(), true).unwrap();
 
         let mut blank_line = record("unsafe-blank-line");
@@ -1233,7 +1243,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::fs::symlink;
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let cache = YoutubeCache::open_at(temp.path(), true).unwrap();
         let request = request("video-corrupt");
         cache.store(&record("video-corrupt")).unwrap();
@@ -1291,7 +1301,7 @@ mod tests {
 
     #[test]
     fn cloud_and_local_requests_for_the_same_video_never_collide() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let cache = YoutubeCache::open_at(temp.path(), true).unwrap();
         let whisper_request = request_with_engine("video-x", crate::cli::Engine::Whisper);
         let cloud_request = cloud_request("video-x", "voxtral-mini-transcribe-3");
@@ -1359,7 +1369,7 @@ mod tests {
 
     #[test]
     fn cache_accepts_cloud_identity_but_rejects_unsafe_cloud_fields() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let cache = YoutubeCache::open_at(temp.path(), true).unwrap();
         let cloud_req = cloud_request("video-cloud", "voxtral-mini-transcribe-3");
         let ok = cloud_record(cloud_req.clone(), "voxtral-mini-transcribe-3");
@@ -1378,7 +1388,7 @@ mod tests {
 
     #[test]
     fn pre_speaker_removal_entries_are_never_served() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let cache = YoutubeCache::open_at(temp.path(), true).unwrap();
         // An entry as written under normalization version 4: its cues still
         // carry the fixed speaker1 label and its request key has the old
@@ -1417,7 +1427,7 @@ mod tests {
 
     #[test]
     fn concurrent_refreshes_leave_a_complete_cache_record() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let base = temp.path().to_path_buf();
         let mut writers = Vec::new();
         for _ in 0..8 {

@@ -578,9 +578,14 @@ fn youtube_tries_voxtral_then_falls_back_to_local_whisper() {
         return;
     }
 
-    let tmp = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(fs::Permissions::from_mode(0o700));
+    let tmp = builder.tempdir().unwrap();
     let temp_dir = tmp.path().join("tmp");
     fs::create_dir_all(&temp_dir).unwrap();
+    fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700)).unwrap();
     let fake = tmp.path().join("fake-yt-dlp");
     let calls = tmp.path().join("youtube-calls.log");
     let voxtral = tmp.path().join("fake-voxtral");
@@ -632,11 +637,8 @@ exit 23
     );
     fs::write(&fake, script).unwrap();
     fs::write(&voxtral, voxtral_script).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(&voxtral, fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&voxtral, fs::Permissions::from_mode(0o700)).unwrap();
 
     let output = polyscribe_cmd()
         .args([
