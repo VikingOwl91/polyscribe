@@ -12,7 +12,7 @@
 //! ```
 //!
 //! CI runs it in the `e2e-transcribe` job with a SHA-256-verified
-//! `ggml-tiny.en.bin` (see `.github/workflows/ci.yml`). The test exercises
+//! `ggml-tiny.en.bin` (see `.gitea/workflows/ci.yml`). The test exercises
 //! the compiled `polyscribe` executable, not library internals: a regression
 //! in ffmpeg decoding, whisper inference, or JSON/SRT output generation
 //! fails the test.

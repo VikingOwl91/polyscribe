@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## Unreleased
+
+### Added
+- Configuration: optional `~/.config/polyscribe/config.toml` (`POLYSCRIBE_CONFIG` override) supporting `engine`, `gpu_backend`, `language`, `voxtral_model`, `models_dir`, and `plugins_dir`. CLI flags override `config.toml`.
+- YouTube: `--gpu-backend <auto|cpu|cuda|hip>` option for local Whisper transcription/fallback.
+
+### Changed
+- Logging: replaced process-global fd 2 redirection (`StderrSilencer`) with thread-safe `whisper_rs::install_logging_hooks()` and removed late `env::set_var` calls during inference.
+- YouTube: moved the unset `POLYSCRIBE_VOXTRAL` wrapper message from normal output to debug (`-v`) so local Whisper runs no longer emit a misleading `"Voxtral is not configured"` notice.
+- Transcribe: `--engine auto` only emits the cloud-upload notice when audio inputs are present, not on JSON-only merges.
+- Dependencies: upgraded workspace major versions (`thiserror` 2, `directories` 6, `toml` 1, `reqwest` 0.13, `sha2` 0.11, `which` 8, `cliclack` 0.5, `clap_mangen` 0.3) while keeping MSRV 1.88.
+- CI & Docs: consolidated roadmap in `ROADMAP.md` (removed `TODO.md`), added `AGENTS.md`, moved CI to `.gitea/workflows/ci.yml` (`ubuntu-26.04`), and streamlined branching/release docs for Gitea `main`.
+
 ## v0.2.0-alpha.1 - 2026-11-24
 
 ### Added

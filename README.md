@@ -73,27 +73,19 @@ polyscribe youtube 'https://www.youtube.com/watch?v=VIDEO_ID' --language en --fo
 polyscribe record
 ```
 
+## Configuration
+
+Optional defaults (such as `engine = "auto"`, `gpu_backend`, `language`, `voxtral_model`, `models_dir`, or `plugins_dir`) can be set in `~/.config/polyscribe/config.toml` (override via `POLYSCRIBE_CONFIG`). CLI flags override `config.toml`. See [Configuration and environment](docs/usage.md#configuration-and-environment).
+
 ## YouTube audio transcription
 
-`polyscribe youtube URL` checks its local transcript cache first. On a cache miss, `yt-dlp` fetches video metadata and the best available audio. PolyScribe never requests or downloads subtitles. The audio is transcribed with the selected engine and the transcript is cached independently of its output format. Use `--refresh` to bypass the cache and acquire a new transcript.
+`polyscribe youtube URL` checks its local transcript cache (`$XDG_CACHE_HOME/polyscribe/youtube/v4/`) before fetching metadata and audio via `yt-dlp` (subtitles are never requested; use `--refresh` to bypass the cache).
 
-By default the audio is transcribed locally (the optional `POLYSCRIBE_VOXTRAL` wrapper, then local Whisper). `--engine voxtral-cloud` sends the downloaded audio to Mistral's transcription API instead (no fallback; see [Engines and cloud upload](docs/usage.md#engines-and-cloud-upload)), and `--engine auto` does that only when the `mistral_token` file is configured, with a local fallback on cloud errors.
-
-`txt` output starts with a YAML frontmatter block (title, source URL, video ID, channel, upload date, duration, language, transcription time and engine); `--no-frontmatter` writes plain text, and `json` carries the same fields. See [YouTube output](docs/usage.md#output-and-errors).
-
-YouTube transcription needs network access to YouTube and a working `yt-dlp` installation. HTTP 403/429 responses and other download failures stop before transcription. See the [CLI usage guide](docs/usage.md#youtube) for cache identity, limits, errors, and options.
-
-If YouTube requests bot verification, install a Netscape-format export as `~/.config/polyscribe/youtube/cookies.txt` (or below `$XDG_CONFIG_HOME`). Use directory mode `0700` and file mode `0600`. PolyScribe automatically uses this file through a temporary copy. On Unix, transcripts are cached separately for each cookie-file version; repeat requests reuse the transcript without downloading or transcribing again. `--cookies /path/to/cookies.txt` overrides the stored file; `--no-cookies` selects the anonymous cache. See [cookie export and setup](docs/usage.md#set-up-youtube-cookies-once). PolyScribe never reads browser cookies automatically.
+By default, audio is transcribed locally (optional `POLYSCRIBE_VOXTRAL` wrapper, then Whisper). Passing `--engine voxtral-cloud` (or `--engine auto` with `~/.config/polyscribe/mistral_token`) uploads only the downloaded audio to Mistral's API; `--gpu-backend` selects `auto|cpu|cuda|hip` for the Whisper path, and `--cookies FILE` or `~/.config/polyscribe/youtube/cookies.txt` (`0600`) handles YouTube bot checks. `txt` output includes YAML metadata frontmatter unless `--no-frontmatter` is set. See [the YouTube reference](docs/usage.md#youtube).
 
 ## Optional Mistral cloud engine
 
-`polyscribe transcribe --engine voxtral-cloud` sends the audio to Mistral's Voxtral transcription API, and the same `--engine`/`--voxtral-model`/`--yes` options work on `polyscribe youtube`, where the already-downloaded audio file is uploaded. It is part of every build (CPU, CUDA, and HIP), needs no GPU, and is only used when you select it. `--engine auto` uses it only if the `mistral_token` file exists (a bare `MISTRAL_API_KEY` does not count) and falls back to the local engine with a warning if the cloud fails; the default engine stays `whisper`. Audio leaves your machine, so PolyScribe prints a one-line notice before the first upload (silence it with `--yes` or `POLYSCRIBE_CLOUD_OK=1`); on `youtube` only the audio file is uploaded, never cookies, the URL, or metadata. The API key is read from `MISTRAL_API_KEY` or, if that is unset, from `~/.config/polyscribe/mistral_token` (keep it mode `0600`); it is never logged. See [transcription engines](docs/usage.md#transcription-engines) and [YouTube engines and cloud upload](docs/usage.md#engines-and-cloud-upload) for options, retries, and the AMD note.
-
-## Optional Voxtral wrapper and Whisper fallback
-
-Voxtral is not bundled or installed by PolyScribe. To use it, set `POLYSCRIBE_VOXTRAL` to an absolute path to a local executable that implements PolyScribe's protocol-v1 wrapper contract. When configured, PolyScribe tries that executable first. If it is unset, times out, exits unsuccessfully, or returns invalid output, PolyScribe makes one local Whisper attempt with the same downloaded audio.
-
-Whisper fallback requires an installed local model. Without a configured Voxtral executable, local Whisper is used directly. See [Voxtral and fallback configuration](docs/usage.md#optional-voxtral-wrapper) for the wrapper interface and model lookup rules.
+`--engine voxtral-cloud` uploads audio to Mistral's Voxtral API on `transcribe` and `youtube` using `MISTRAL_API_KEY` or `~/.config/polyscribe/mistral_token` (`0600`). `--engine auto` activates the cloud only when `mistral_token` is present and falls back to local Whisper on cloud errors; the built-in default stays `whisper`. See [Transcription engines](docs/usage.md#transcription-engines) and [Optional Voxtral wrapper](docs/usage.md#optional-voxtral-wrapper) for details.
 
 ## Supported output formats
 
@@ -125,7 +117,7 @@ The full environment-variable reference and defaults are in [usage](docs/usage.m
 - [Release and branch process](docs/releases.md)
 - [Packaging notes](docs/release-packaging.md)
 - [Changelog](CHANGELOG.md)
-- [Backlog](TODO.md)
+- [Roadmap](ROADMAP.md)
 
 ## Limitations and project maturity
 

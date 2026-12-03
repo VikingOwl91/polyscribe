@@ -1,48 +1,37 @@
 # Contributing to PolyScribe
 
-Thanks for your interest in contributing! This guide explains the workflow and the checklist to follow before opening a Pull Request.
+Thanks for your interest in contributing. This guide explains the workflow and checklist before opening a Pull Request.
 
 The repository is a Cargo workspace: `polyscribe-core` (engine), `polyscribe-cli` (the `polyscribe` binary), `polyscribe-host` / `polyscribe-protocol` (plugin system), and `plugins/polyscribe-plugin-example` (reference plugin).
 
-Workflow (fork → branch → PR)
-1) Fork the repository to your account.
-2) Create a branch off the integration branch (`dev`); `main` only carries published releases:
-   - `git checkout -b feature/short-description` (or `fix/…`, `chore/…`)
-3) Make changes with focused commits and good messages (conventional-commit style, e.g. `[feat] …`, `[fix] …`, `[refactor] …`, `[docs] …`, `[test] …`, `[build] …`).
-4) Run the checklist below.
-5) Push and open a Pull request against `dev` on Gitea, the source of truth.
+## Workflow
 
-The branch model, release procedure and platform roles are described in
-`docs/releases.md`. Gitea is the canonical repository and GitHub is its
-synchronized mirror. GitHub Actions is the authoritative CI for merges: every
-required check must pass on the exact PR head. Gitea Actions are informational
-while no functional Gitea runner is available. A missing Gitea runner does not
-justify bypassing a failing GitHub check. CI policy changes need review and
-must be documented in `docs/ci.md` and `docs/releases.md`.
+1. Fork the repository on Gitea (`somegit.dev/Owlibou/polyscribe`).
+2. Create a short-lived branch off `main`:
+   - `git checkout -b feat/short-description` (or `fix/...`, `chore/...`)
+3. Make focused commits using Conventional Commits (`feat:`, `fix:`, `docs:`, `build:`, `refactor:`, `test:`, `chore:`).
+4. Run the developer checklist below.
+5. Push and open a Pull Request against `main` on Gitea.
 
-Developer checklist (before opening a PR)
-- Format:
-  - `cargo fmt --all -- --check` (clean)
-- Build:
-  - `cargo build --workspace --all-targets` (no warnings)
-- Tests:
-  - `cargo test --workspace` (all tests pass; the suite needs no network, models, or GPU — run it with `--workspace` so the plugin end-to-end tests are included)
-- Lints:
-  - `cargo clippy --workspace --all-targets -- -D warnings` (fix warnings)
-- MSRV:
-  - `cargo +1.88 check --workspace --all-targets` if you touched dependencies or used new std APIs
-- Documentation:
-  - Update README/docs for user-visible changes
-  - Update `CHANGELOG.md` for notable changes
-- Tests for changes:
-  - Add or update tests for bug fixes and new features where reasonable
+See [branching and releases](docs/releases.md) and [the CI checklist](docs/ci.md) for branch rules and merge gates.
 
-Local development tips
+## Developer checklist (before opening a PR)
+
+- Format: `cargo fmt --all -- --check`
+- Build: `cargo build --workspace --all-targets --locked`
+- Tests: `cargo test --workspace --locked` (runs all workspace tests without network, models, or GPU)
+- Lints: `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- MSRV: `cargo +1.88 check --workspace --all-targets --locked` (when changing dependencies or std APIs)
+- Docs: update `README.md` / `docs/usage.md` for user-visible changes and add a short note under `## Unreleased` in `CHANGELOG.md` when appropriate
+- Tests for changes: add or update tests for bug fixes and new features
+
+## Local development tips
+
 - Use `cargo run -p polyscribe-cli -- <args>` during development.
-- Keep functions small and focused; prefer clear error messages with context.
-- Prerequisites: ffmpeg on `PATH`; for GPU builds, the matching runtime (CUDA/ROCm) and `--features gpu-cuda` / `--features gpu-hip` on `polyscribe-cli`.
+- Prerequisites: `ffmpeg` on `PATH`; for GPU builds, install the matching runtime (CUDA/ROCm) and pass `--features gpu-cuda` or `--features gpu-hip` to `polyscribe-cli`.
 - Some tests simulate GPU detection using env vars (`POLYSCRIBE_TEST_FORCE_*`); do not rely on these flags in production code paths.
-- The workspace lints (`[workspace.lints]`) deny unused imports; CI enforces clippy with warnings as errors.
+- Workspace lints (`[workspace.lints]`) deny unused imports; CI enforces clippy with warnings as errors.
 
-Code of conduct
-- Be respectful and constructive. Assume good intent.
+## Code of conduct
+
+Be respectful and constructive. Assume good intent.

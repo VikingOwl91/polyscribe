@@ -5,13 +5,13 @@
 The repository is a Cargo workspace. Package the CLI crate; the engine and plugin crates are libraries/build artifacts of it:
 
 - CLI crate: `crates/polyscribe-cli` (binary `polyscribe`)
-- Install from source: `cargo install --path crates/polyscribe-cli`
+- Install from source: `cargo install --path crates/polyscribe-cli --locked`
 - Reference plugin: `plugins/polyscribe-plugin-example` (binary `polyscribe-plugin-example`); ship it on `PATH` or document installing it into `$XDG_DATA_HOME/polyscribe/plugins`.
 
 ## Build requirements
 
-- Rust 1.88+ (MSRV), a C/C++ toolchain, `cmake`, and `libclang` (whisper.cpp is compiled from source and its bindings generated with bindgen).
-- HTTPS uses rustls (pure Rust, bundled Mozilla roots); there is no OpenSSL build or runtime dependency.
+- Rust 1.88+ (MSRV), a C/C++ toolchain, `cmake`, and `libclang` (whisper.cpp is compiled from source with bindgen; `aws-lc-rs` for `rustls` also uses `cmake`).
+- HTTPS uses `rustls` with OS root certificates (`rustls-platform-verifier`); there is no OpenSSL build or runtime dependency.
 
 ## Model directory layout
 
@@ -35,9 +35,9 @@ The repository is a Cargo workspace. Package the CLI crate; the engine and plugi
   - `ffmpeg`
   - (optional) CUDA/ROCm runtimes matching enabled features
 - Build:
-  - CPU-only: `cargo build --release -p polyscribe-cli`
-  - CUDA: `cargo build --release -p polyscribe-cli --features gpu-cuda`
-  - HIP: `cargo build --release -p polyscribe-cli --features gpu-hip`
+  - CPU-only: `cargo build --release --locked -p polyscribe-cli`
+  - CUDA: `cargo build --release --locked -p polyscribe-cli --features gpu-cuda`
+  - HIP: `cargo build --release --locked -p polyscribe-cli --features gpu-hip`
 - Place README and docs under `/usr/share/doc/polyscribe`.
 - Do not place models under `/usr/share` directly; prefer the XDG data path resolved at runtime.
 

@@ -21,7 +21,7 @@ GPU was not detected / which backends exist?
 - There is no Vulkan backend; `--gpu-backend vulkan` is rejected by the CLI.
 
 Is there automatic speaker diarization?
-- No. Speaker labels are assigned manually per input file with `--set-speaker-names` (or default to the sanitized file stem). Diarization is on the backlog (TODO.md).
+- No. Speaker labels are assigned manually per input file with `--set-speaker-names` (or default to the sanitized file stem). Diarization is on the roadmap (see [ROADMAP.md](../ROADMAP.md)).
 
 Which directories are used?
 - Transcription models: `$XDG_DATA_HOME/polyscribe/models` (or `~/.local/share/polyscribe/models`), same in debug and release builds; override `POLYSCRIBE_MODELS_DIR`.
