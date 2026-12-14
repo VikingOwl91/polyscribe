@@ -142,8 +142,14 @@ pub fn resolve_cloud_choice(
 pub enum KeyCmd {
     /// Store a provider's API key in the system keyring. The key is read
     /// from a hidden prompt, or from the first line of stdin when stdin is
-    /// not a terminal; it is never taken from the command line.
-    Set { provider: Provider },
+    /// not a terminal; it is never taken from the command line. Before it is
+    /// stored, one request asks the provider whether it accepts the key.
+    Set {
+        provider: Provider,
+        /// Store the key without asking the provider first (offline use)
+        #[arg(long)]
+        no_verify: bool,
+    },
     /// Remove a provider's API key from the system keyring
     Rm { provider: Provider },
     /// Show where each provider's API key comes from (never the key)
@@ -864,5 +870,22 @@ mod tests {
             assert!(msg.contains("--engine cloud"), "{msg}");
             assert!(check_cloud_flags(engine, None, Some("m")).is_err());
         }
+    }
+
+    #[test]
+    fn test_key_set_parses_no_verify() {
+        let cli =
+            Cli::try_parse_from(["polyscribe", "key", "set", "openrouter", "--no-verify"]).unwrap();
+        let Commands::Key {
+            cmd: KeyCmd::Set {
+                provider,
+                no_verify,
+            },
+        } = cli.command
+        else {
+            panic!("expected key set");
+        };
+        assert_eq!(provider, Provider::Openrouter);
+        assert!(no_verify);
     }
 }

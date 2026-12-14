@@ -396,6 +396,70 @@ fn map_response(
     entries
 }
 
+/// Timeout of the key check of `polyscribe key set`.
+const KEY_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What the provider answered to an API key.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyCheck {
+    /// Accepted, with a short note on the key's limits when the provider
+    /// reports them.
+    Accepted(Option<String>),
+    /// Refused with this HTTP status (401 or 403).
+    Rejected(u16),
+}
+
+/// Ask the provider whether it accepts `key`: one authenticated GET of
+/// `key_check_path`, no audio and no billable request. An error means the
+/// answer was neither (no connection, another HTTP status); its text never
+/// contains the key.
+pub fn check_key(provider: &CloudProvider, key: &str) -> Result<KeyCheck> {
+    check_key_at(
+        provider,
+        key,
+        &format!("{}{}", provider.api_base, provider.key_check_path),
+    )
+}
+
+fn check_key_at(provider: &CloudProvider, key: &str, url: &str) -> Result<KeyCheck> {
+    let client = Client::builder()
+        .timeout(KEY_CHECK_TIMEOUT)
+        .build()
+        .map_err(|e| {
+            anyhow!(
+                "Failed to build the HTTP client for the {} API: {e}",
+                provider.name
+            )
+        })?;
+    let response = client.get(url).bearer_auth(key).send().map_err(|e| {
+        anyhow!(
+            "could not reach the {} API: {}",
+            provider.name,
+            scrub(&e.to_string(), key)
+        )
+    })?;
+    let status = response.status();
+    if matches!(status.as_u16(), 401 | 403) {
+        return Ok(KeyCheck::Rejected(status.as_u16()));
+    }
+    let body = response.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow!(
+            "{} API error: HTTP {} {}",
+            provider.name,
+            status.as_u16(),
+            scrub(&body, key)
+        )
+        .into());
+    }
+    let note = provider.key_check_note.and_then(|note| {
+        serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|answer| note(&answer))
+    });
+    Ok(KeyCheck::Accepted(note))
+}
+
 /// Replace the API key in a text that is about to be shown in an error
 /// message, and truncate the result. Defense in depth: the key should never
 /// appear in a response body, but if it ever does, it must not be reported.
@@ -737,6 +801,68 @@ mod tests {
         assert!(
             upload_warning(&OPENROUTER, "no-prefix")
                 .contains("passes it on to the provider of the model,")
+        );
+    }
+
+    #[test]
+    fn test_key_check_accepts_rejects_and_reports() {
+        let (endpoint, requests) =
+            spawn_mock(vec![
+            Reply::Static(200, r#"{"data":[]}"#.to_string()),
+            Reply::Static(
+                200,
+                r#"{"data":{"free_model_daily_requests":{"used":1,"limit":1000,"remaining":999}}}"#
+                    .to_string(),
+            ),
+            Reply::Static(200, "not json".to_string()),
+            Reply::Static(401, r#"{"error":{"message":"User not found."}}"#.to_string()),
+            Reply::EchoAuthHeader(500),
+        ]);
+        assert_eq!(
+            check_key_at(&MISTRAL, TEST_KEY, &endpoint).unwrap(),
+            KeyCheck::Accepted(None)
+        );
+        assert_eq!(
+            check_key_at(&OPENROUTER, TEST_KEY, &endpoint).unwrap(),
+            KeyCheck::Accepted(Some(
+                "free models: 999 of 1000 requests left today".to_string()
+            ))
+        );
+        assert_eq!(
+            check_key_at(&OPENROUTER, TEST_KEY, &endpoint).unwrap(),
+            KeyCheck::Accepted(None)
+        );
+        assert_eq!(
+            check_key_at(&OPENROUTER, TEST_KEY, &endpoint).unwrap(),
+            KeyCheck::Rejected(401)
+        );
+        let msg = format!(
+            "{:#}",
+            check_key_at(&MISTRAL, TEST_KEY, &endpoint).unwrap_err()
+        );
+        assert!(msg.contains("Mistral API error: HTTP 500"), "{msg}");
+        assert!(!msg.contains(TEST_KEY), "{msg}");
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 5);
+        let head = recorded[0].head.to_ascii_lowercase();
+        assert!(head.starts_with("get "), "{head}");
+        assert!(
+            head.contains("authorization: bearer test-secret-key-123"),
+            "{head}"
+        );
+        assert!(recorded[0].body.is_empty());
+    }
+
+    #[test]
+    fn test_key_check_paths() {
+        assert_eq!(
+            format!("{}{}", MISTRAL.api_base, MISTRAL.key_check_path),
+            "https://api.mistral.ai/v1/models"
+        );
+        assert_eq!(
+            format!("{}{}", OPENROUTER.api_base, OPENROUTER.key_check_path),
+            "https://openrouter.ai/api/v1/key"
         );
     }
 

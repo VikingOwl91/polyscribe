@@ -87,13 +87,17 @@ fn status_names_the_winning_source_and_never_the_key() {
 #[test]
 fn set_reads_stdin_and_fails_cleanly_when_the_keyring_is_off() {
     let dir = tempfile::tempdir().unwrap();
-    let output = run_with_stdin(
-        key_command(dir.path(), &["set", "mistral"]),
-        "piped-secret-key\nsecond line\n",
-    );
+    let mut command = key_command(dir.path(), &["set", "mistral"]);
+    // A key check would fail on this proxy and warn; with the keyring off
+    // the command must stop before it sends the key anywhere.
+    command
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("https_proxy", "http://127.0.0.1:9");
+    let output = run_with_stdin(command, "piped-secret-key\nsecond line\n");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("POLYSCRIBE_NO_KEYRING"), "{stderr}");
+    assert!(!stderr.contains("Could not check"), "{stderr}");
     assert!(!stderr.contains("piped-secret-key"), "{stderr}");
 }
 

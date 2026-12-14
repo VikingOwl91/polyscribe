@@ -45,6 +45,12 @@ pub struct CloudProvider {
     /// The API routes to models of other providers: the upload warning names
     /// the upstream provider (the model id prefix) as well.
     pub routes_to_model_providers: bool,
+    /// A cheap authenticated GET below `api_base` that answers 401 or 403 for
+    /// a bad key; `polyscribe key set` checks a new key with it.
+    pub key_check_path: &'static str,
+    /// Turns the JSON answer of `key_check_path` into a short note on the
+    /// key's limits, for providers that report them.
+    pub key_check_note: Option<fn(&serde_json::Value) -> Option<String>>,
 }
 
 /// Mistral's Audio Transcriptions API (Voxtral). The default model is a
@@ -69,6 +75,8 @@ pub static MISTRAL: CloudProvider = CloudProvider {
     extra_fields: &[("timestamp_granularities", "segment")],
     extra_fields_optional: false,
     routes_to_model_providers: false,
+    key_check_path: "/v1/models",
+    key_check_note: None,
 };
 
 /// OpenRouter's OpenAI-compatible transcription endpoint, which routes to
@@ -96,7 +104,20 @@ pub static OPENROUTER: CloudProvider = CloudProvider {
     ],
     extra_fields_optional: true,
     routes_to_model_providers: true,
+    key_check_path: "/api/v1/key",
+    key_check_note: Some(openrouter_key_note),
 };
+
+/// The free-model allowance of an OpenRouter key, from `GET /api/v1/key`
+/// (`data.free_model_daily_requests`).
+fn openrouter_key_note(answer: &serde_json::Value) -> Option<String> {
+    let free = answer.get("data")?.get("free_model_daily_requests")?;
+    let remaining = free.get("remaining")?.as_u64()?;
+    let limit = free.get("limit")?.as_u64()?;
+    Some(format!(
+        "free models: {remaining} of {limit} requests left today"
+    ))
+}
 
 /// Every provider preset, in the order `polyscribe key status` lists them.
 pub static PROVIDERS: [&CloudProvider; 2] = [&MISTRAL, &OPENROUTER];
@@ -176,6 +197,18 @@ impl CloudProvider {
             return Err(anyhow!("The {} API key is empty; nothing was stored.", self.name).into());
         }
         keyring::store(self.id, key).map_err(|e| {
+            anyhow!(
+                "Cannot store the {} API key in the system keyring: {e}",
+                self.name
+            )
+            .into()
+        })
+    }
+
+    /// Fails when `store_key_in_keyring` could not work (keyring turned off
+    /// or not available), without reading or writing a key.
+    pub fn check_keyring_usable(&self) -> Result<()> {
+        keyring::usable().map_err(|e| {
             anyhow!(
                 "Cannot store the {} API key in the system keyring: {e}",
                 self.name

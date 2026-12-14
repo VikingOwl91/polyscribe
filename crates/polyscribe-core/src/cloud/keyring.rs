@@ -58,6 +58,12 @@ pub(super) fn delete(account: &str) -> Result<bool, KeyringError> {
     }
 }
 
+/// Whether a key could be stored: the opt-out is off and the platform store
+/// can be set up. Reads and writes nothing.
+pub(super) fn usable() -> Result<(), KeyringError> {
+    entry("").map(drop)
+}
+
 fn entry(account: &str) -> Result<Entry, KeyringError> {
     if env::var(ENV_NO_KEYRING).is_ok_and(|v| v == "1") {
         return Err(KeyringError(format!(

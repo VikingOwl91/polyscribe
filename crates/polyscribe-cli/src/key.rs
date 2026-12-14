@@ -7,21 +7,30 @@ use std::io::{self, Read};
 
 use anyhow::{Result, anyhow};
 use clap::ValueEnum;
-use polyscribe_core::cloud::{CloudProvider, KeySource};
+use polyscribe_core::cloud::{CloudProvider, KeyCheck, KeySource};
 use polyscribe_core::ui;
 
 use crate::cli::{KeyCmd, Provider};
 
 pub fn run(cmd: KeyCmd) -> Result<()> {
     match cmd {
-        KeyCmd::Set { provider } => set(provider.preset()),
+        KeyCmd::Set {
+            provider,
+            no_verify,
+        } => set(provider.preset(), !no_verify),
         KeyCmd::Rm { provider } => remove(provider.preset()),
         KeyCmd::Status => status(),
     }
 }
 
-fn set(provider: &CloudProvider) -> Result<()> {
+fn set(provider: &CloudProvider, verify: bool) -> Result<()> {
     let key = read_key(provider)?;
+    // A keyring that cannot take the key fails here, before the key goes
+    // over the network.
+    provider.check_keyring_usable()?;
+    if verify && let Some(note) = verify_key(provider, &key)? {
+        ui::info(note);
+    }
     provider.store_key_in_keyring(&key)?;
     ui::success(format!(
         "Stored the {} API key in the system keyring.",
@@ -46,6 +55,30 @@ fn set(provider: &CloudProvider) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Ask the provider whether it accepts the key. A refused key is an error
+/// and is not stored; when the provider cannot be asked, the key is stored
+/// anyway with a warning. Returns a note on the key's limits, if any.
+fn verify_key(provider: &CloudProvider, key: &str) -> Result<Option<String>> {
+    match polyscribe_core::cloud::check_key(provider, key) {
+        Ok(KeyCheck::Accepted(limits)) => Ok(Some(match limits {
+            Some(limits) => format!("{} accepted the key ({limits}).", provider.name),
+            None => format!("{} accepted the key.", provider.name),
+        })),
+        Ok(KeyCheck::Rejected(status)) => Err(anyhow!(
+            "{} rejected the key (HTTP {status}); nothing was stored. Check it at {}.",
+            provider.name,
+            provider.key_url
+        )),
+        Err(error) => {
+            ui::warn(format!(
+                "Could not check the key with {} ({error:#}); storing it unchecked.",
+                provider.name
+            ));
+            Ok(None)
+        }
+    }
 }
 
 /// The key from a hidden prompt on a terminal, else the first line of

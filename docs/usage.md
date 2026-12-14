@@ -322,7 +322,7 @@ Manage the API keys of the cloud engines in the system keyring: the Secret Servi
 
 | Syntax | Effect and example |
 |---|---|
-| `key set <PROVIDER>` | Store the key, replacing a stored one. On a terminal the key is read from a hidden prompt, otherwise from the first line of stdin: `pass show mistral \| polyscribe key set mistral`. The key is never accepted as an argument, because arguments end up in the shell history and the process list. With `--no-interaction` on a terminal there is no prompt, so pipe the key. |
+| `key set <PROVIDER> [--no-verify]` | Store the key, replacing a stored one. Before storing, one authenticated GET asks the provider whether it accepts the key (Mistral: `GET https://api.mistral.ai/v1/models`, OpenRouter: `GET https://openrouter.ai/api/v1/key`, which also reports how many free-model requests are left today). A key answered with HTTP 401 or 403 is not stored; when the provider cannot be reached, the key is stored with a warning. `--no-verify` skips the check. With the keyring turned off or unavailable, the command fails before the key is sent anywhere. On a terminal the key is read from a hidden prompt, otherwise from the first line of stdin: `pass show mistral \| polyscribe key set mistral`. The key is never accepted as an argument, because arguments end up in the shell history and the process list. With `--no-interaction` on a terminal there is no prompt, so pipe the key. |
 | `key rm <PROVIDER>` | Remove the stored key: `polyscribe key rm openrouter` |
 | `key status` | Print one line per provider on stdout naming the source the key would come from (environment variable, system keyring, or token file), never the key: `polyscribe key status` |
 
