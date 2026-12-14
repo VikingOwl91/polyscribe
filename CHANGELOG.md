@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## Unreleased
+
+### Fixed
+- Cloud: error bodies of the transcription API are cut at 500 characters without a spurious `...` on shorter non-ASCII bodies.
+
 ## v0.2.0-alpha.2 - 2026-12-03
 
 ### Added
