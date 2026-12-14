@@ -361,8 +361,9 @@ fn scrub(text: &str, api_key: &str) -> String {
     } else {
         text.replace(api_key, "***")
     };
-    let mut out: String = scrubbed.chars().take(500).collect();
-    if scrubbed.len() > 500 {
+    let mut chars = scrubbed.chars();
+    let mut out: String = chars.by_ref().take(500).collect();
+    if chars.next().is_some() {
         out.push_str("...");
     }
     out
@@ -610,6 +611,17 @@ mod tests {
         assert!(msg.contains("***"), "the echoed key is scrubbed: {msg}");
         // A 4xx (other than 429) is never retried.
         assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_scrub_truncates_by_characters_not_bytes() {
+        // 300 two-byte characters: 600 bytes, but under the 500 character cap.
+        let short = "ä".repeat(300);
+        assert_eq!(scrub(&short, TEST_KEY), short);
+        let long = "ä".repeat(501);
+        let out = scrub(&long, TEST_KEY);
+        assert_eq!(out.chars().count(), 503);
+        assert!(out.ends_with("ä..."), "{out}");
     }
 
     #[test]
