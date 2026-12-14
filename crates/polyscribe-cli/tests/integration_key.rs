@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MIT
+
+//! Integration tests for the `key` subcommand. Every run sets
+//! `POLYSCRIBE_NO_KEYRING=1`, so the system keyring of this machine is never
+//! read or changed; the keyring round trip itself is covered by the unit
+//! tests in `polyscribe-core` against a mock store.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_polyscribe")
+}
+
+fn key_command(config: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(bin());
+    command
+        .args(["--no-interaction", "key"])
+        .args(args)
+        .env("XDG_CONFIG_HOME", config)
+        .env("HOME", config)
+        .env("POLYSCRIBE_NO_KEYRING", "1")
+        .env_remove("MISTRAL_API_KEY")
+        .env_remove("POLYSCRIBE_MISTRAL_TOKEN_FILE");
+    command
+}
+
+fn run_with_stdin(mut command: Command, input: &str) -> Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("launch polyscribe");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn status_names_the_winning_source_and_never_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let none = key_command(dir.path(), &["status"]).output().unwrap();
+    assert!(none.status.success());
+    let stdout = String::from_utf8_lossy(&none.stdout);
+    assert!(
+        stdout.contains("mistral: no key (store one with `polyscribe key set mistral`)"),
+        "{stdout}"
+    );
+
+    let token = dir.path().join("mistral_token");
+    std::fs::write(&token, "file-secret-key\n").unwrap();
+    let file = key_command(dir.path(), &["status"])
+        .env("POLYSCRIBE_MISTRAL_TOKEN_FILE", &token)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&file.stdout);
+    assert!(stdout.contains("mistral: token file "), "{stdout}");
+    assert!(!stdout.contains("file-secret-key"), "{stdout}");
+
+    let env = key_command(dir.path(), &["status"])
+        .env("POLYSCRIBE_MISTRAL_TOKEN_FILE", &token)
+        .env("MISTRAL_API_KEY", "env-secret-key")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&env.stdout);
+    let stderr = String::from_utf8_lossy(&env.stderr);
+    assert!(
+        stdout.contains("mistral: environment variable MISTRAL_API_KEY"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("env-secret-key") && !stderr.contains("env-secret-key"));
+}
+
+#[test]
+fn set_reads_stdin_and_fails_cleanly_when_the_keyring_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_with_stdin(
+        key_command(dir.path(), &["set", "mistral"]),
+        "piped-secret-key\nsecond line\n",
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("POLYSCRIBE_NO_KEYRING"), "{stderr}");
+    assert!(!stderr.contains("piped-secret-key"), "{stderr}");
+}
+
+#[test]
+fn set_refuses_an_empty_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_with_stdin(key_command(dir.path(), &["set", "mistral"]), "  \n");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("No Mistral API key given"), "{stderr}");
+}
+
+#[test]
+fn set_does_not_take_the_key_as_an_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = key_command(dir.path(), &["set", "mistral", "argv-secret-key"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+}
+
+#[test]
+fn rm_fails_cleanly_when_the_keyring_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = key_command(dir.path(), &["rm", "mistral"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("POLYSCRIBE_NO_KEYRING"), "{stderr}");
+}

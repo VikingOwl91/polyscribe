@@ -65,6 +65,33 @@ impl From<polyscribe_core::config::ConfigEngine> for Engine {
     }
 }
 
+/// A cloud provider whose API key `polyscribe key` manages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum KeyProvider {
+    /// Mistral (engine `voxtral-cloud`)
+    Mistral,
+}
+
+impl KeyProvider {
+    pub fn preset(self) -> &'static polyscribe_core::cloud::CloudProvider {
+        match self {
+            Self::Mistral => &polyscribe_core::cloud::MISTRAL,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KeyCmd {
+    /// Store a provider's API key in the system keyring. The key is read
+    /// from a hidden prompt, or from the first line of stdin when stdin is
+    /// not a terminal; it is never taken from the command line.
+    Set { provider: KeyProvider },
+    /// Remove a provider's API key from the system keyring
+    Rm { provider: KeyProvider },
+    /// Show where each provider's API key comes from (never the key)
+    Status,
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct OutputOpts {
     /// Request structured JSON where supported; suppress decorative logs
@@ -206,6 +233,12 @@ pub enum Commands {
     Plugins {
         #[command(subcommand)]
         cmd: PluginsCmd,
+    },
+
+    /// Manage cloud API keys in the system keyring
+    Key {
+        #[command(subcommand)]
+        cmd: KeyCmd,
     },
 
     /// Generate shell completions to stdout

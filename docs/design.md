@@ -4,7 +4,7 @@
 
 PolyScribe is a Cargo workspace CLI that orchestrates:
 
-- `polyscribe-cli` (`crates/polyscribe-cli`): the `polyscribe` binary. `cli.rs` defines the Clap interface and `main.rs` dispatches commands. `transcribe.rs` handles local file transcription and JSON transcript merging; `record.rs` handles live capture; `youtube.rs`, `youtube_voxtral.rs`, `youtube_transcript.rs`, `youtube_process.rs`, and `youtube_cache.rs` implement audio-only YouTube acquisition, validation, process supervision, and caching. `output.rs` handles CLI output modes.
+- `polyscribe-cli` (`crates/polyscribe-cli`): the `polyscribe` binary. `cli.rs` defines the Clap interface and `main.rs` dispatches commands. `transcribe.rs` handles local file transcription and JSON transcript merging; `record.rs` handles live capture; `key.rs` manages cloud API keys in the system keyring; `youtube.rs`, `youtube_voxtral.rs`, `youtube_transcript.rs`, `youtube_process.rs`, and `youtube_cache.rs` implement audio-only YouTube acquisition, validation, process supervision, and caching. `output.rs` handles CLI output modes.
 - `polyscribe-core` (`crates/polyscribe-core`): the engine —
   - `backend.rs`: backend selection, the `TranscribeBackend` implementations (CPU/CUDA/HIP via whisper-rs) and the reconciliation of the windows,
   - `capture.rs`: the live capture from PipeWire (`PipeWireCapture`),
@@ -59,6 +59,7 @@ The YouTube command does not install `SIGINT` or `SIGTERM` handlers. Default sig
 - Video metadata and downloaded audio come from remote services. Metadata output is size-bounded, parsed as JSON, and checked against the requested video ID. Audio is passed to ffmpeg and whichever local transcription engine is selected.
 - `yt-dlp` and the Voxtral wrapper are local executables selected through `PATH` or configuration. They run with the caller's privileges and are not sandboxed. `yt-dlp` receives a restricted environment with private temporary/cache/config paths; Voxtral receives an allowlisted environment and the local audio path. Arbitrary Voxtral stderr is not forwarded to the user.
 - The transcript cache is local state with an explicit owner/permission and symlink policy. Records are size-limited, validated, and atomically replaced. The cache is not a trust boundary for transcript correctness; loaded cue data is validated again.
+- Cloud API keys come from the provider's environment variable, the system keyring (Secret Service, Keychain, or Credential Manager through `keyring-core`), or the provider's token file, in that order. They are never logged, written to files, or part of cache keys; API error bodies are scrubbed of them, and keyring errors are mapped to PolyScribe's own messages because some variants carry the raw secret bytes. `polyscribe key` reads a key from a hidden prompt or stdin, never from argv. Audio leaves the machine only with `--engine voxtral-cloud` or an `auto` run that found the token file.
 - Plugins are also caller-selected local executables. The host forwards their protocol output and stderr, but does not sandbox them or constrain their network access.
 
 ### Long recordings

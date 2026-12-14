@@ -193,6 +193,7 @@ fn youtube_command(
         // Never read the real Mistral credentials of this machine in a test.
         .env_remove("MISTRAL_API_KEY")
         .env_remove("POLYSCRIBE_MISTRAL_TOKEN_FILE")
+        .env("POLYSCRIBE_NO_KEYRING", "1")
         .env_remove("POLYSCRIBE_CLOUD_OK");
     if let Some(voxtral) = voxtral {
         command.env("POLYSCRIBE_VOXTRAL", voxtral);

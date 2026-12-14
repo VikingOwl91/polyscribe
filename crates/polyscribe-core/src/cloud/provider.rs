@@ -10,12 +10,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::anyhow;
 
-use super::{ENV_CLOUD_OK, cloud_consent_given};
+use super::{ENV_CLOUD_OK, cloud_consent_given, keyring};
 use crate::prelude::*;
 
 /// A cloud transcription provider.
 #[derive(Debug)]
 pub struct CloudProvider {
+    /// Short id: the keyring user name and the `polyscribe key` argument.
+    pub id: &'static str,
     /// Provider name in messages ("Mistral").
     pub name: &'static str,
     /// The `--engine` value that selects this provider, named in errors.
@@ -47,6 +49,7 @@ pub struct CloudProvider {
 /// - https://docs.mistral.ai/api/endpoint/audio/transcriptions
 /// - https://docs.mistral.ai/studio/audio/specs-and-limits/limits
 pub static MISTRAL: CloudProvider = CloudProvider {
+    id: "mistral",
     name: "Mistral",
     engine: "voxtral-cloud",
     api_base: "https://api.mistral.ai",
@@ -70,35 +73,88 @@ impl CloudProvider {
         self.api_base.trim_start_matches("https://")
     }
 
-    /// The API key: the provider's environment variable first, then the
-    /// token file, else an actionable error. The key itself never appears in
-    /// an error message.
+    /// The API key, else an actionable error. The key itself never appears
+    /// in an error message.
     pub(super) fn api_key(&self) -> Result<String> {
+        match self.find_key()? {
+            Some((key, _)) => Ok(key),
+            None => Err(anyhow!(
+                "No {} API key found. The {} engine needs one (create it at {}): store it with \
+                 `polyscribe key set {}`, set {}, or put it in {}.",
+                self.name,
+                self.engine,
+                self.key_url,
+                self.id,
+                self.env_api_key,
+                self.shown_token_file_path()
+            )
+            .into()),
+        }
+    }
+
+    /// Where the API key comes from, without the key: the same lookup as
+    /// the upload uses.
+    pub fn key_source(&self) -> Result<Option<KeySource>> {
+        Ok(self.find_key()?.map(|(_, source)| source))
+    }
+
+    /// The API key and its source. The environment variable wins, then the
+    /// system keyring, then the token file. A keyring that cannot be used
+    /// (no session bus, locked, turned off) is skipped with a debug note, so
+    /// it never breaks the other two sources.
+    fn find_key(&self) -> Result<Option<(String, KeySource)>> {
         if let Ok(key) = env::var(self.env_api_key)
             && !key.trim().is_empty()
         {
-            return Ok(key.trim().to_string());
+            return Ok(Some((
+                key.trim().to_string(),
+                KeySource::Env(self.env_api_key),
+            )));
+        }
+        match keyring::read(self.id) {
+            Ok(Some(key)) => return Ok(Some((key, KeySource::Keyring))),
+            Ok(None) => {}
+            Err(e) => crate::dlog!(1, "{} API key: keyring skipped: {e}", self.name),
         }
         if let Some(path) = self.token_file_path()
             && let Some(key) = self.read_token_file(&path)?
         {
-            return Ok(key);
+            return Ok(Some((key, KeySource::TokenFile(path))));
         }
-        Err(anyhow!(
-            "No {} API key found. The {} engine needs one (create it at {}): set {}, or put it \
-             in {}.",
-            self.name,
-            self.engine,
-            self.key_url,
-            self.env_api_key,
-            self.shown_token_file_path()
-        )
-        .into())
+        Ok(None)
+    }
+
+    /// Store the API key in the system keyring, replacing an existing one.
+    /// The key is trimmed; an empty key is refused.
+    pub fn store_key_in_keyring(&self, key: &str) -> Result<()> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(anyhow!("The {} API key is empty; nothing was stored.", self.name).into());
+        }
+        keyring::store(self.id, key).map_err(|e| {
+            anyhow!(
+                "Cannot store the {} API key in the system keyring: {e}",
+                self.name
+            )
+            .into()
+        })
+    }
+
+    /// Remove the API key from the system keyring. Returns whether one was
+    /// stored.
+    pub fn remove_key_from_keyring(&self) -> Result<bool> {
+        keyring::delete(self.id).map_err(|e| {
+            anyhow!(
+                "Cannot remove the {} API key from the system keyring: {e}",
+                self.name
+            )
+            .into()
+        })
     }
 
     /// Path of the token file: the override variable, else the token file
     /// name in the polyscribe config directory.
-    fn token_file_path(&self) -> Option<PathBuf> {
+    pub fn token_file_path(&self) -> Option<PathBuf> {
         if let Some(p) = env::var_os(self.env_token_file).filter(|p| !p.is_empty()) {
             return Some(PathBuf::from(p));
         }
@@ -171,6 +227,17 @@ impl CloudProvider {
     }
 }
 
+/// Where an API key was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySource {
+    /// The provider's environment variable (its name).
+    Env(&'static str),
+    /// The system keyring.
+    Keyring,
+    /// The token file at this path.
+    TokenFile(PathBuf),
+}
+
 static AUTO_CLOUD_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Warn once per process when the token file is readable by group/others.
@@ -211,6 +278,7 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("MISTRAL_API_KEY"), "{msg}");
         assert!(msg.contains("absent"), "{msg}");
+        assert!(msg.contains("polyscribe key set mistral"), "{msg}");
         match old {
             Some(v) => unsafe { env::set_var(MISTRAL.env_api_key, v) },
             None => unsafe { env::remove_var(MISTRAL.env_api_key) },
@@ -297,6 +365,73 @@ mod tests {
         match old_file {
             Some(v) => unsafe { env::set_var(MISTRAL.env_token_file, v) },
             None => unsafe { env::remove_var(MISTRAL.env_token_file) },
+        }
+    }
+
+    #[test]
+    fn test_key_order_is_env_then_keyring_then_token_file() {
+        // Unit tests run against the in-memory mock keyring, never the
+        // keyring of this machine.
+        let _guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let old_key = env::var(MISTRAL.env_api_key).ok();
+        let old_file = env::var_os(MISTRAL.env_token_file);
+        let old_off = env::var_os(keyring::ENV_NO_KEYRING);
+        unsafe { env::remove_var(keyring::ENV_NO_KEYRING) };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mistral_token");
+        std::fs::write(&file, "file-key\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        unsafe { env::set_var(MISTRAL.env_token_file, &file) };
+        unsafe { env::set_var(MISTRAL.env_api_key, "env-key") };
+        MISTRAL.store_key_in_keyring("  keyring-key \n").unwrap();
+
+        assert_eq!(MISTRAL.api_key().unwrap(), "env-key");
+        assert_eq!(
+            MISTRAL.key_source().unwrap(),
+            Some(KeySource::Env("MISTRAL_API_KEY"))
+        );
+
+        unsafe { env::remove_var(MISTRAL.env_api_key) };
+        assert_eq!(MISTRAL.api_key().unwrap(), "keyring-key");
+        assert_eq!(MISTRAL.key_source().unwrap(), Some(KeySource::Keyring));
+
+        // The opt-out skips the keyring and refuses writes.
+        unsafe { env::set_var(keyring::ENV_NO_KEYRING, "1") };
+        assert_eq!(MISTRAL.api_key().unwrap(), "file-key");
+        let msg = format!("{:#}", MISTRAL.store_key_in_keyring("other").unwrap_err());
+        assert!(msg.contains("POLYSCRIBE_NO_KEYRING"), "{msg}");
+        assert!(!msg.contains("other"), "{msg}");
+        unsafe { env::remove_var(keyring::ENV_NO_KEYRING) };
+
+        assert!(MISTRAL.remove_key_from_keyring().unwrap());
+        assert!(!MISTRAL.remove_key_from_keyring().unwrap());
+        assert_eq!(MISTRAL.api_key().unwrap(), "file-key");
+        assert_eq!(
+            MISTRAL.key_source().unwrap(),
+            Some(KeySource::TokenFile(file.clone()))
+        );
+
+        // An empty key is refused and stores nothing.
+        assert!(MISTRAL.store_key_in_keyring(" \n").is_err());
+        assert_eq!(
+            MISTRAL.key_source().unwrap(),
+            Some(KeySource::TokenFile(file))
+        );
+
+        match old_key {
+            Some(v) => unsafe { env::set_var(MISTRAL.env_api_key, v) },
+            None => unsafe { env::remove_var(MISTRAL.env_api_key) },
+        }
+        match old_file {
+            Some(v) => unsafe { env::set_var(MISTRAL.env_token_file, v) },
+            None => unsafe { env::remove_var(MISTRAL.env_token_file) },
+        }
+        if let Some(v) = old_off {
+            unsafe { env::set_var(keyring::ENV_NO_KEYRING, v) };
         }
     }
 }

@@ -11,11 +11,12 @@ polyscribe youtube [OPTIONS] <URL>
 polyscribe record [OPTIONS]
 polyscribe models <COMMAND>
 polyscribe plugins <COMMAND>
+polyscribe key <set|rm|status> [PROVIDER]
 polyscribe completions <bash|zsh|fish|powershell|elvish>
 polyscribe man
 ```
 
-Commands are `transcribe`, `youtube`, `record`, `models`, `plugins`, `completions`, and `man`. Clap also provides `help` and `--version`.
+Commands are `transcribe`, `youtube`, `record`, `models`, `plugins`, `key`, `completions`, and `man`. Clap also provides `help` and `--version`.
 
 Global options:
 
@@ -59,8 +60,8 @@ Accepted media extensions are `mp3`, `wav`, `m4a`, `mp4`, `aac`, `flac`, `ogg`, 
 ### Transcription engines
 
 - `whisper` (default) is the local whisper.cpp engine described above, including the `cuda` and `hip` backends. It is unchanged.
-- `voxtral-cloud` sends audio to the Mistral Audio Transcriptions API (`POST https://api.mistral.ai/v1/audio/transcriptions`). It is part of every build, needs no GPU and therefore works the same in the CPU, CUDA and HIP builds. It is opt-in with no automatic fallback from a local engine. Before the first upload of a run a one-line warning goes to stderr. The API key is read from `MISTRAL_API_KEY`, or when that is unset from the file `mistral_token` in the polyscribe config directory (`~/.config/polyscribe/mistral_token` on Linux, `POLYSCRIBE_MISTRAL_TOKEN_FILE` overrides the path; keep it `chmod 600`). It is never logged or written to files. Long audio is decoded locally in 30 s windows and uploaded as small WAV chunks; segment timestamps from the API are shifted to the window position, and when the API returns none, the chunk bounds are used. Retries happen only on HTTP 429 and 5xx. It is covered by tests against a local mock server and was exercised once against the live API with a 3-minute English clip.
-- `auto` picks the engine per run. It uses `voxtral-cloud` only when the token file exists and holds a non-empty key (same path as above, including the `POLYSCRIBE_MISTRAL_TOKEN_FILE` override); in that case a one-line notice on stderr names the token file and states that audio is uploaded, and `--engine whisper` stays local (suppress the notice with `--yes` or `POLYSCRIBE_CLOUD_OK=1`). The `MISTRAL_API_KEY` environment variable alone does NOT activate the cloud in `auto`, because other tools set it too and audio would otherwise be uploaded unintentionally. Without the token file, `auto` runs the local `whisper` engine. When `auto` uses the cloud and a request fails (network error, HTTP 401, 429 after the retries, 5xx, or a broken response), a warning with the scrubbed error goes to stderr and the rest of the run falls back to local whisper; the fallback is sticky, so the cloud is not tried again in that run. Explicit `--engine voxtral-cloud` gets no fallback and aborts on error as before.
+- `voxtral-cloud` sends audio to the Mistral Audio Transcriptions API (`POST https://api.mistral.ai/v1/audio/transcriptions`). It is part of every build, needs no GPU and therefore works the same in the CPU, CUDA and HIP builds. It is opt-in with no automatic fallback from a local engine. Before the first upload of a run a one-line warning goes to stderr. The API key is read from `MISTRAL_API_KEY`, then from the system keyring (store it with `polyscribe key set mistral`, see [`key`](#key)), then from the file `mistral_token` in the polyscribe config directory (`~/.config/polyscribe/mistral_token` on Linux, `POLYSCRIBE_MISTRAL_TOKEN_FILE` overrides the path; keep it `chmod 600`, a file readable by others gets a warning). It is never logged or written to files. Long audio is decoded locally in 30 s windows and uploaded as small WAV chunks; segment timestamps from the API are shifted to the window position, and when the API returns none, the chunk bounds are used. Retries happen only on HTTP 429 and 5xx. It is covered by tests against a local mock server and was exercised once against the live API with a 3-minute English clip.
+- `auto` picks the engine per run. It uses `voxtral-cloud` only when the token file exists and holds a non-empty key (same path as above, including the `POLYSCRIBE_MISTRAL_TOKEN_FILE` override); in that case a one-line notice on stderr names the token file and states that audio is uploaded, and `--engine whisper` stays local (suppress the notice with `--yes` or `POLYSCRIBE_CLOUD_OK=1`). The `MISTRAL_API_KEY` environment variable alone does NOT activate the cloud in `auto`, because other tools set it too and audio would otherwise be uploaded unintentionally. A key stored only in the system keyring does not activate it either; `auto` looks for the token file only. Without the token file, `auto` runs the local `whisper` engine. When `auto` uses the cloud and a request fails (network error, HTTP 401, 429 after the retries, 5xx, or a broken response), a warning with the scrubbed error goes to stderr and the rest of the run falls back to local whisper; the fallback is sticky, so the cloud is not tried again in that run. Explicit `--engine voxtral-cloud` gets no fallback and aborts on error as before.
 - AMD GPUs: whisper with `gpu-hip` stays the GPU path. `voxtral-cloud` is the AMD-friendly Voxtral route, because the compute happens at Mistral. A local Voxtral engine is not part of this build.
 
 ### Examples and output
@@ -151,7 +152,7 @@ polyscribe youtube 'https://www.youtube.com/shorts/VIDEO_ID' --cookies /path/to/
 `--engine` selects how the downloaded audio is transcribed:
 
 - `whisper` (default) is the unchanged local path: the optional `POLYSCRIBE_VOXTRAL` wrapper first, then one local Whisper attempt.
-- `voxtral-cloud` transcribes the downloaded audio file with Mistral's Audio Transcriptions API (`POST https://api.mistral.ai/v1/audio/transcriptions`, see [Transcription engines](#transcription-engines) for the shared details: model, chunking, retries). There is no fallback: a cloud error aborts the run with the `cloud` error category. The API key is read from `MISTRAL_API_KEY` or the `mistral_token` file (same rules as for `transcribe`); it is never logged, never written to files, and never part of any cache entry, and it is scrubbed from error messages.
+- `voxtral-cloud` transcribes the downloaded audio file with Mistral's Audio Transcriptions API (`POST https://api.mistral.ai/v1/audio/transcriptions`, see [Transcription engines](#transcription-engines) for the shared details: model, chunking, retries). There is no fallback: a cloud error aborts the run with the `cloud` error category. The API key is read from `MISTRAL_API_KEY`, the system keyring, or the `mistral_token` file (same order as for `transcribe`); it is never logged, never written to files, and never part of any cache entry, and it is scrubbed from error messages.
 - `auto` uses `voxtral-cloud` only when the `mistral_token` file is configured (the `MISTRAL_API_KEY` env var alone does not activate it), prints the same one-line notice as `transcribe --engine auto`, and falls back to the local path (wrapper, then Whisper) with a visible warning when the cloud fails. Without the token file, `auto` is the local path directly.
 
 Data protection: with `--engine voxtral-cloud` or a cloud-resolving `auto`, only the audio file that was already downloaded locally for this run is uploaded to Mistral. No cookies, no URL, and no video metadata are sent. Before the first upload of a run a one-line warning goes to stderr; suppress it with `--yes` or `POLYSCRIBE_CLOUD_OK=1`.
@@ -198,7 +199,7 @@ Common failures are reported on stderr with a category such as `invalid_url`, `i
 - `invalid_cookies`: supply a readable, nonempty regular file in Netscape format, at most 4 MiB.
 - HTTP 403/429 or another download error: check that the video is available to your network/account and try again later. PolyScribe does not start transcription after a download failure and does not retry through captions.
 - Voxtral failure followed by a Whisper error: install a Whisper model or point `WHISPER_MODEL` at a valid local model. See [Whisper model lookup](#whisper-model-lookup).
-- `cloud`: the Mistral cloud engine failed (no API key, HTTP error, or an invalid response). With `--engine auto` this category only appears when the local fallback failed too; with `--engine voxtral-cloud` there is no fallback. Set `MISTRAL_API_KEY` or create the `mistral_token` file, and use `--engine whisper` to stay local.
+- `cloud`: the Mistral cloud engine failed (no API key, HTTP error, or an invalid response). With `--engine auto` this category only appears when the local fallback failed too; with `--engine voxtral-cloud` there is no fallback. Store a key with `polyscribe key set mistral`, set `MISTRAL_API_KEY`, or create the `mistral_token` file, and use `--engine whisper` to stay local.
 - Unsupported caption mode: remove `--captions-only`; caption transcription is not implemented.
 - Invalid output path or unwritable destination: use a path without `..` components or control characters and ensure its parent directory exists and is writable.
 
@@ -309,6 +310,18 @@ Discover and run local plugin executables. PolyScribe searches `PATH` and the pl
 
 If omitted, `--payload` defaults to `{}`. Valid JSON text is sent as a JSON value; non-JSON text is sent as a JSON string. Child stderr is inherited by the terminal. A missing plugin, invalid JSON from `info`, or nonzero `run` exit is an error. `plugins run` forwards stdout lines and does not validate their contents. The `--payload` option avoids a name collision with global `--json`.
 
+## `key`
+
+Manage the API keys of the cloud engines in the system keyring: the Secret Service (GNOME Keyring, KWallet, KeePassXC) on Linux and the BSDs, the Keychain on macOS, the Credential Manager on Windows. Each key is one entry with the service `polyscribe` and the provider id as user name. The only provider so far is `mistral` (engine `voxtral-cloud`).
+
+| Syntax | Effect and example |
+|---|---|
+| `key set <PROVIDER>` | Store the key, replacing a stored one. On a terminal the key is read from a hidden prompt, otherwise from the first line of stdin: `pass show mistral \| polyscribe key set mistral`. The key is never accepted as an argument, because arguments end up in the shell history and the process list. With `--no-interaction` on a terminal there is no prompt, so pipe the key. |
+| `key rm <PROVIDER>` | Remove the stored key: `polyscribe key rm mistral` |
+| `key status` | Print one line per provider on stdout naming the source the key would come from (environment variable, system keyring, or token file), never the key: `polyscribe key status` |
+
+Lookup order for every upload: the environment variable (`MISTRAL_API_KEY`), then the system keyring, then the token file (`mistral_token`). A keyring that cannot be used (no session bus over SSH or in CI, a locked keyring, no keyring support on the platform) is skipped, and the lookup continues with the token file; `-v` shows why it was skipped. `POLYSCRIBE_NO_KEYRING=1` turns the keyring off: lookups skip it, and `key set`/`key rm` fail. `--engine auto` still only looks for the token file (see [Transcription engines](#transcription-engines)). The keyring support on macOS and Windows is untested; CI covers Linux only, and the workspace does not compile on Windows yet.
+
 ## `completions` and `man`
 
 Both commands write generated content to stdout and can be redirected to files:
@@ -353,8 +366,9 @@ voxtral_model = "voxtral-mini-transcribe-3"
 | `WHISPER_MODEL` | Select one exact local Whisper model file. |
 | `POLYSCRIBE_YTDLP` | Select the `yt-dlp` executable file instead of searching `PATH`. |
 | `POLYSCRIBE_VOXTRAL` | Absolute path to the optional local Voxtral wrapper. Unset by default. |
-| `MISTRAL_API_KEY` | Mistral API key, read only by `--engine voxtral-cloud`; falls back to the `mistral_token` file in the config directory. Never logged or written to files. |
+| `MISTRAL_API_KEY` | Mistral API key, read only by `--engine voxtral-cloud`; takes precedence over the system keyring and the `mistral_token` file in the config directory. Never logged or written to files. |
 | `POLYSCRIBE_MISTRAL_TOKEN_FILE` | Override the path of the Mistral token file. |
+| `POLYSCRIBE_NO_KEYRING` | Set to `1` to turn the system keyring off: API key lookups skip it and `polyscribe key set`/`rm` fail. |
 | `POLYSCRIBE_CLOUD_OK` | Set to `1` to suppress the one-time upload warning of `voxtral-cloud` (same as `--yes`). |
 | `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `HOME` | Resolve model, cache, config, and plugin paths. |
 | `POLYSCRIBE_CACHE_DIR` | Override the model-download cache base; model files are stored below its `models/` child. |

@@ -50,7 +50,9 @@ fn polyscribe_cmd() -> Command {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/.absent-config.toml"),
     )
     .env_remove("MISTRAL_API_KEY")
-    .env_remove("POLYSCRIBE_MISTRAL_TOKEN_FILE");
+    .env_remove("POLYSCRIBE_MISTRAL_TOKEN_FILE")
+    // Never read a key from the system keyring of this machine.
+    .env("POLYSCRIBE_NO_KEYRING", "1");
     cmd
 }
 

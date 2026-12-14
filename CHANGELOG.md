@@ -6,6 +6,9 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## Unreleased
 
+### Added
+- Cloud API keys in the system keyring: `polyscribe key set|rm|status` stores, removes, and locates the key of a cloud provider (`mistral` so far) in the Secret Service on Linux and the BSDs, the Keychain on macOS, or the Credential Manager on Windows (macOS and Windows untested). The key comes from a hidden prompt or stdin, never from an argument, and `status` never prints it. Lookup order is `MISTRAL_API_KEY`, then the keyring, then the `mistral_token` file; an unusable keyring (no session bus, locked) is skipped. `POLYSCRIBE_NO_KEYRING=1` turns the keyring off. `--engine auto` still only looks for the token file. The missing-key error now names `polyscribe key set mistral`.
+
 ### Fixed
 - Cloud: error bodies of the transcription API are cut at 500 characters without a spurious `...` on shorter non-ASCII bodies.
 

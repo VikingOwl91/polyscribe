@@ -15,16 +15,19 @@
 //!
 //! Privacy: this engine is pure opt-in and there is no automatic fallback
 //! from a local engine to this one. The API key is read from the provider's
-//! environment variable or, when that is unset, from the provider's token
-//! file in the polyscribe config directory. It is never stored in the
+//! environment variable, then from the system keyring, then from the
+//! provider's token file in the polyscribe config directory. It is never
+//! stored in the
 //! backend (so `Debug` cannot leak it), never logged, and never written to
 //! files or cache keys; error messages scrub it from response bodies. Before
 //! the first upload of a run a one-line warning is written to stderr
 //! (suppressible with `--yes` or `POLYSCRIBE_CLOUD_OK=1`).
 
+mod keyring;
 mod provider;
 
-pub use provider::{CloudProvider, MISTRAL};
+pub use keyring::{ENV_NO_KEYRING, KeyringError};
+pub use provider::{CloudProvider, KeySource, MISTRAL};
 
 use std::env;
 use std::path::Path;

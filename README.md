@@ -85,7 +85,7 @@ By default, audio is transcribed locally (optional `POLYSCRIBE_VOXTRAL` wrapper,
 
 ## Optional Mistral cloud engine
 
-`--engine voxtral-cloud` uploads audio to Mistral's Voxtral API on `transcribe` and `youtube` using `MISTRAL_API_KEY` or `~/.config/polyscribe/mistral_token` (`0600`). `--engine auto` activates the cloud only when `mistral_token` is present and falls back to local Whisper on cloud errors; the built-in default stays `whisper`. See [Transcription engines](docs/usage.md#transcription-engines) and [Optional Voxtral wrapper](docs/usage.md#optional-voxtral-wrapper) for details.
+`--engine voxtral-cloud` uploads audio to Mistral's Voxtral API on `transcribe` and `youtube` using `MISTRAL_API_KEY`, the system keyring (`polyscribe key set mistral`), or `~/.config/polyscribe/mistral_token` (`0600`). `--engine auto` activates the cloud only when `mistral_token` is present and falls back to local Whisper on cloud errors; the built-in default stays `whisper`. See [Transcription engines](docs/usage.md#transcription-engines) and [Optional Voxtral wrapper](docs/usage.md#optional-voxtral-wrapper) for details.
 
 ## Supported output formats
 
@@ -101,7 +101,7 @@ The commands have different output schemas. See [output behavior and piping](doc
 - `POLYSCRIBE_MODELS_DIR` overrides the transcription model directory.
 - `POLYSCRIBE_YTDLP` selects a specific `yt-dlp` file; otherwise it is found on `PATH`.
 - `POLYSCRIBE_VOXTRAL` selects the optional Voxtral wrapper executable.
-- `MISTRAL_API_KEY` or the `mistral_token` file in the config directory provides the key for `--engine voxtral-cloud`.
+- `MISTRAL_API_KEY`, the system keyring (`polyscribe key set mistral`), or the `mistral_token` file in the config directory provides the key for `--engine voxtral-cloud`, in that order.
 - `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_CONFIG_HOME` determine default model, transcript-cache, and configuration locations.
 - `HF_TOKEN` is used for authenticated Hugging Face model requests when set.
 

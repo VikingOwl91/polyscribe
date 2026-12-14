@@ -1,4 +1,5 @@
 mod cli;
+mod key;
 mod output;
 mod record;
 mod transcribe;
@@ -682,6 +683,8 @@ fn main() -> Result<()> {
                 }
             }
         }
+
+        Commands::Key { cmd } => key::run(cmd),
 
         Commands::Completions { shell } => {
             use clap_complete::{generate, shells};
