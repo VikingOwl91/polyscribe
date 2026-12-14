@@ -349,6 +349,39 @@ struct TranscriptionSegment {
     speaker_id: Option<String>,
 }
 
+/// Remove model control tokens such as `<|speaker:0|>` or `<|endoftext|>`.
+///
+/// A token is `<|`, then text without whitespace and without another `<|`,
+/// then `|>`. Anything else (bracketed annotations like `[music]`, an
+/// unterminated `<|`) stays. The whitespace left behind is collapsed only
+/// when a token was removed, so text without tokens is only trimmed.
+fn strip_control_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut removed = false;
+    let mut rest = text;
+    while let Some(pos) = rest.find("<|") {
+        let (head, tail) = rest.split_at(pos);
+        out.push_str(head);
+        let body = &tail[2..];
+        if let Some(end) = body.find("|>")
+            && !body[..end].contains(char::is_whitespace)
+            && !body[..end].contains("<|")
+        {
+            removed = true;
+            rest = &body[end + 2..];
+        } else {
+            out.push('<');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    if removed {
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        out.trim().to_string()
+    }
+}
+
 /// Map a chunk response to output entries.
 ///
 /// Segment timestamps of the response are relative to the chunk, so they are
@@ -367,7 +400,7 @@ fn map_response(
         else {
             continue;
         };
-        let text = text.trim();
+        let text = strip_control_tokens(text);
         if text.is_empty() || !start.is_finite() || !end.is_finite() || end <= start {
             continue;
         }
@@ -376,20 +409,20 @@ fn map_response(
             speaker: speaker.to_string(),
             start: start + offset,
             end: end + offset,
-            text: text.to_string(),
+            text,
         });
     }
     if entries.is_empty()
         && let Some(text) = &response.text
     {
-        let text = text.trim();
+        let text = strip_control_tokens(text);
         if !text.is_empty() {
             entries.push(OutputEntry {
                 id: 0,
                 speaker: speaker.to_string(),
                 start: offset,
                 end: window.end_seconds(),
-                text: text.to_string(),
+                text,
             });
         }
     }
@@ -980,6 +1013,64 @@ mod tests {
         assert_eq!(entries[0].text, "full text");
         assert_eq!(entries[0].start, 0.0);
         assert_eq!(entries[0].end, 1.0);
+    }
+
+    #[test]
+    fn test_strip_control_tokens_removes_the_fish_speaker_token() {
+        assert_eq!(
+            strip_control_tokens(
+                "<|speaker:0|> [voice from the audio] This is a short test recording."
+            ),
+            "[voice from the audio] This is a short test recording."
+        );
+    }
+
+    #[test]
+    fn test_strip_control_tokens_token_only_text_is_empty() {
+        assert_eq!(strip_control_tokens(" <|speaker:0|><|endoftext|> "), "");
+    }
+
+    #[test]
+    fn test_strip_control_tokens_leaves_text_without_tokens_untouched() {
+        assert_eq!(
+            strip_control_tokens("  a  b [music] <b> | > "),
+            "a  b [music] <b> | >"
+        );
+    }
+
+    #[test]
+    fn test_strip_control_tokens_collapses_the_space_left_behind() {
+        assert_eq!(strip_control_tokens("a <|x|>b"), "a b");
+        assert_eq!(strip_control_tokens("a <|x|> b"), "a b");
+        assert_eq!(
+            strip_control_tokens("<|en|>Hello <|x|> world"),
+            "Hello world"
+        );
+    }
+
+    #[test]
+    fn test_strip_control_tokens_keeps_unterminated_and_spaced_markers() {
+        assert_eq!(strip_control_tokens("a <| b"), "a <| b");
+        assert_eq!(strip_control_tokens("<| spaced |> hi"), "<| spaced |> hi");
+        assert_eq!(strip_control_tokens("<|a <|b|> c"), "<|a c");
+    }
+
+    #[test]
+    fn test_map_response_strips_control_tokens() {
+        let response: TranscriptionResponse = serde_json::from_str(
+            r#"{"text":"<|speaker:0|> full","segments":[{"text":"<|speaker:0|> [voice from the audio] Hello","start":0.0,"end":1.0},{"text":" <|endoftext|> ","start":1.0,"end":2.0},{"text":"world","start":2.0,"end":3.0}]}"#,
+        )
+        .unwrap();
+        let entries = map_response(&response, &window(0, 48_000), "bob");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].text, "[voice from the audio] Hello");
+        assert_eq!(entries[1].text, "world");
+
+        let fallback: TranscriptionResponse =
+            serde_json::from_str(r#"{"text":"<|speaker:0|> full text","segments":[]}"#).unwrap();
+        let entries = map_response(&fallback, &window(0, 16_000), "bob");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "full text");
     }
 
     #[test]

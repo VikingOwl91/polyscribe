@@ -13,6 +13,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Fixed
 - Cloud: error bodies of the transcription API are cut at 500 characters without a spurious `...` on shorter non-ASCII bodies.
+- Cloud: model control tokens such as `<|speaker:0|>` are removed from the transcript text of every cloud provider; bracketed annotations like `[music]` are kept.
 
 ## v0.2.0-alpha.2 - 2026-12-03
 
