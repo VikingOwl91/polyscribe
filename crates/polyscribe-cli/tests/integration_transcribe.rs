@@ -49,7 +49,12 @@ fn polyscribe_cmd() -> Command {
     cmd.env(
         "POLYSCRIBE_CONFIG",
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/.absent-config.toml"),
-    );
+    )
+    // Never read a real API key from the environment, the keyring, or the
+    // token file.
+    .env("POLYSCRIBE_NO_KEYRING", "1")
+    .env_remove("MISTRAL_API_KEY")
+    .env_remove("POLYSCRIBE_MISTRAL_TOKEN_FILE");
     cmd
 }
 
@@ -210,7 +215,7 @@ fn input_filename_controls_are_escaped_in_terminal_diagnostics() {
         .join("record\u{1b}]52;c;aGVsbG8=\u{7}.unknown");
     fs::write(&input, b"not a supported media file").unwrap();
 
-    let output = Command::new(bin())
+    let output = polyscribe_cmd()
         .args(["--no-interaction", "--no-progress", "transcribe"])
         .arg(&input)
         .output()
@@ -358,7 +363,7 @@ fn cli_merge_and_separate_writes_both_kinds_of_outputs() {
 #[test]
 fn cli_set_speaker_names_merge_prompts_and_uses_names() {
     // Also validate that -q does not suppress prompts by running with -q
-    let mut child = Command::new(bin())
+    let mut child = polyscribe_cmd()
         .args([OsStr::new("--quiet")])
         .arg("transcribe")
         .arg(fixture("1-s0wlz.json"))
@@ -416,7 +421,7 @@ fn cli_no_interaction_skips_speaker_prompts_and_uses_defaults() {
 #[test]
 fn cli_set_speaker_names_separate_single_input() {
     let out_dir = tempfile::tempdir().unwrap();
-    let mut child = Command::new(bin())
+    let mut child = polyscribe_cmd()
         .arg("transcribe")
         .arg(fixture("3-schmendrizzle.json"))
         .arg("--set-speaker-names")
@@ -505,7 +510,7 @@ fn verbosity_verbose_emits_debug_logs_on_stderr() {
 // CLI argument validation and error-path tests
 #[test]
 fn cli_transcribe_requires_inputs() {
-    let output = Command::new(bin())
+    let output = polyscribe_cmd()
         .arg("transcribe")
         .output()
         .expect("failed to spawn polyscribe");
@@ -635,7 +640,7 @@ fn cli_trailing_output_argument_is_treated_as_output() {
     // the output path is a file base, so the merged JSON lands in its parent.
     let tmp = tempfile::tempdir().unwrap();
     let out_base = tmp.path().join("out_base");
-    let output = Command::new(bin())
+    let output = polyscribe_cmd()
         .arg("transcribe")
         .arg(fixture("1-s0wlz.json"))
         .arg(fixture("2-vikingowl.json"))
@@ -716,7 +721,7 @@ fn ffmpeg_stderr_controls_are_escaped_in_terminal_diagnostics() {
     paths.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
-    let output = Command::new(bin())
+    let output = polyscribe_cmd()
         .args(["--no-interaction", "transcribe", "--language", "en"])
         .arg(fixture("sample.mp3"))
         .env("PATH", std::env::join_paths(paths).unwrap())

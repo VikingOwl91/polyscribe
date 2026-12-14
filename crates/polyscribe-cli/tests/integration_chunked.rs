@@ -6,7 +6,7 @@
 //! ones here cover the paths that fail before a model is loaded: the
 //! decoding of the input and the error reporting.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn bin() -> &'static str {
@@ -34,6 +34,15 @@ fn write_empty_wav(path: &Path) {
 
 fn transcribe(input: &Path) -> Output {
     Command::new(bin())
+        // Ignore the user's config.toml (an `engine = "auto"` there would
+        // reach the cloud path) and never read a real API key.
+        .env(
+            "POLYSCRIBE_CONFIG",
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/.absent-config.toml"),
+        )
+        .env("POLYSCRIBE_NO_KEYRING", "1")
+        .env_remove("MISTRAL_API_KEY")
+        .env_remove("POLYSCRIBE_MISTRAL_TOKEN_FILE")
         .args(["--no-interaction", "--no-progress", "transcribe"])
         .arg(input)
         .args(["--language", "en", "-o"])
