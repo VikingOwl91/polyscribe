@@ -20,7 +20,7 @@ use polyscribe_core::output::{
 use polyscribe_core::ui::progress::{ProgressReporter, TranscriptProgress};
 use polyscribe_core::{date_prefix, normalize_lang_code};
 
-use crate::cli::{Engine, GpuBackend};
+use crate::cli::{Engine, GpuBackend, Provider};
 
 /// Arguments for the `transcribe` subcommand.
 pub struct TranscribeArgs {
@@ -31,6 +31,8 @@ pub struct TranscribeArgs {
     pub set_speaker_names: bool,
     pub engine: Engine,
     pub voxtral_model: Option<String>,
+    pub provider: Provider,
+    pub model: Option<String>,
     pub yes: bool,
     pub gpu_backend: GpuBackend,
     pub gpu_layers: usize,
@@ -45,6 +47,9 @@ pub enum ResolvedEngine {
     /// Explicit `--engine voxtral-cloud`: no fallback, a cloud error aborts
     /// the run as before.
     VoxtralCloud,
+    /// Explicit `--engine cloud` with the provider from `--provider`: no
+    /// fallback either.
+    Cloud,
     /// `--engine auto` resolved to the cloud: cloud first, and after the
     /// first cloud error the rest of the run falls back to local whisper.
     AutoCloud,
@@ -59,6 +64,7 @@ pub fn resolve_engine(engine: Engine) -> ResolvedEngine {
     match engine {
         Engine::Whisper => ResolvedEngine::Whisper,
         Engine::VoxtralCloud => ResolvedEngine::VoxtralCloud,
+        Engine::Cloud => ResolvedEngine::Cloud,
         Engine::Auto => {
             if MISTRAL.token_file_configured() {
                 ResolvedEngine::AutoCloud
@@ -139,6 +145,19 @@ pub fn run(args: TranscribeArgs) -> Result<()> {
                 .unwrap_or_else(|| MISTRAL.default_model.to_string());
             polyscribe_core::dlog!(1, "Using engine voxtral-cloud with model {model}");
             Box::new(CloudBackend::new(&MISTRAL, model)?)
+        }
+        ResolvedEngine::Cloud => {
+            let provider = args.provider.preset();
+            let model = args
+                .model
+                .clone()
+                .unwrap_or_else(|| provider.default_model.to_string());
+            polyscribe_core::dlog!(
+                1,
+                "Using engine cloud with provider {} and model {model}",
+                provider.id
+            );
+            Box::new(CloudBackend::new(provider, model)?)
         }
         ResolvedEngine::AutoCloud => {
             if any_audio {
@@ -455,6 +474,7 @@ mod tests {
             resolve_engine(Engine::VoxtralCloud),
             ResolvedEngine::VoxtralCloud
         );
+        assert_eq!(resolve_engine(Engine::Cloud), ResolvedEngine::Cloud);
     }
 
     #[test]

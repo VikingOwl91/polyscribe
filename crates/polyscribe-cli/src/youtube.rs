@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow};
 use polyscribe_core::backend::{
     BackendKind, ModelSession, TranscribeBackend, select_backend, transcribe_with_decoder_timeout,
 };
-use polyscribe_core::cloud::{CloudBackend, MISTRAL};
+use polyscribe_core::cloud::{CloudBackend, CloudProvider, MISTRAL};
 use polyscribe_core::find_model_file;
 use polyscribe_core::ui::progress::TranscriptProgress;
 use polyscribe_core::youtube::{
@@ -211,6 +211,8 @@ pub fn run(
     no_frontmatter: bool,
     engine: Engine,
     voxtral_model: Option<String>,
+    provider: crate::cli::Provider,
+    model: Option<String>,
     yes: bool,
     gpu_backend: crate::cli::GpuBackend,
 ) -> Result<()> {
@@ -256,6 +258,14 @@ pub fn run(
         cookie_file_identity: cookies.as_ref().map(|cookies| cookies.identity.clone()),
         engine,
         voxtral_model: voxtral_model.clone(),
+        cloud_provider: matches!(engine, Engine::Cloud).then(|| provider.preset().id.to_string()),
+        cloud_model: model.clone().filter(|_| matches!(engine, Engine::Cloud)),
+    };
+    // The cloud the selected engine talks to: `cloud` uses --provider and
+    // --model, `voxtral-cloud` and `auto` use Mistral and --voxtral-model.
+    let (cloud_provider, cloud_model) = match engine {
+        Engine::Cloud => (provider.preset(), model),
+        _ => (&MISTRAL, voxtral_model),
     };
 
     // Unix file identity separates authenticated requests without retaining secrets.
@@ -333,7 +343,8 @@ pub fn run(
         &request,
         &voxtral_config,
         resolved_engine,
-        voxtral_model,
+        cloud_provider,
+        cloud_model,
         gpu_backend,
     )?;
     write_transcript(
@@ -778,14 +789,15 @@ fn transcribe_audio(
     request: &RequestKey,
     voxtral_config: &VoxtralConfigSnapshot,
     engine: ResolvedEngine,
-    voxtral_model: Option<String>,
+    cloud_provider: &'static CloudProvider,
+    cloud_model: Option<String>,
     gpu_backend: crate::cli::GpuBackend,
 ) -> Result<CacheRecord> {
     let audio_path = download_audio(context, url)?;
     polyscribe_core::ilog!("YouTube audio downloaded; starting transcription...");
     let (source, cues) = transcribe_with_selected_engine(
         engine,
-        || transcribe_cloud(&audio_path, language, voxtral_model.clone()),
+        || transcribe_cloud(&audio_path, language, cloud_provider, cloud_model.clone()),
         || {
             transcribe_with_whisper_fallback(
                 language,
@@ -851,6 +863,13 @@ fn transcribe_with_selected_engine(
                 format!("Mistral cloud transcription failed: {error:#}"),
             ),
         }),
+        ResolvedEngine::Cloud => cloud().map_err(|error| match failure_kind(&error) {
+            Some(_) => error,
+            None => youtube_error(
+                YouTubeErrorKind::Cloud,
+                format!("Cloud transcription failed: {error:#}"),
+            ),
+        }),
         ResolvedEngine::AutoCloud => match cloud() {
             Ok(result) => Ok(result),
             Err(cloud_error) => {
@@ -875,26 +894,28 @@ fn transcribe_with_selected_engine(
     }
 }
 
-/// Transcribe the downloaded audio file with the Mistral cloud engine
-/// (`CloudBackend` with the `MISTRAL` preset). Only the audio file is
-/// uploaded; no cookies, URL, or video metadata are sent. The API key never
-/// appears in any error message (the backend scrubs it). The cloud path
-/// attaches no speaker label.
+/// Transcribe the downloaded audio file with a cloud engine (`CloudBackend`
+/// with the given provider preset). Only the audio file is uploaded; no
+/// cookies, URL, or video metadata are sent. The API key never appears in
+/// any error message (the backend scrubs it). The cloud path attaches no
+/// speaker label.
 fn transcribe_cloud(
     audio_path: &Path,
     language: Option<&str>,
-    voxtral_model: Option<String>,
+    provider: &'static CloudProvider,
+    model: Option<String>,
 ) -> Result<(SourceIdentity, Vec<CaptionCue>)> {
-    let model = voxtral_model.unwrap_or_else(|| MISTRAL.default_model.to_string());
-    polyscribe_core::ilog!("Transcribing with the Mistral cloud engine (model {model})...");
-    let mut backend = CloudBackend::new(&MISTRAL, model.clone()).map_err(|error| {
+    let name = provider.name;
+    let model = model.unwrap_or_else(|| provider.default_model.to_string());
+    polyscribe_core::ilog!("Transcribing with the {name} cloud engine (model {model})...");
+    let mut backend = CloudBackend::new(provider, model.clone()).map_err(|error| {
         youtube_error(
             YouTubeErrorKind::Cloud,
-            format!("could not set up the Mistral cloud engine: {error:#}"),
+            format!("could not set up the {name} cloud engine: {error:#}"),
         )
     })?;
     let transcript_progress =
-        TranscriptProgress::start("Transcribing YouTube audio (Mistral cloud)");
+        TranscriptProgress::start(format!("Transcribing YouTube audio ({name} cloud)"));
     let progress = |percent: i32| {
         transcript_progress.update(percent);
         if !transcript_progress.is_enabled() {
@@ -916,28 +937,35 @@ fn transcribe_cloud(
     let entries = result.map_err(|error| {
         youtube_error(
             YouTubeErrorKind::Cloud,
-            format!("Mistral cloud transcription failed: {error:#}"),
+            format!("{name} cloud transcription failed: {error:#}"),
         )
     })?;
     if entries.is_empty() {
         return Err(youtube_error(
             YouTubeErrorKind::Cloud,
-            "Mistral cloud produced no transcript cues",
+            format!("{name} cloud produced no transcript cues"),
         ));
     }
     let cues = entries_to_cues(entries).map_err(|reason| {
         youtube_error(
             YouTubeErrorKind::Cloud,
-            format!("Mistral cloud produced invalid transcript cues: {reason}"),
+            format!("{name} cloud produced invalid transcript cues: {reason}"),
         )
     })?;
-    Ok((
+    let language_hint = language.map(ToString::to_string);
+    let source = if provider.id == MISTRAL.id {
         SourceIdentity::CloudVoxtral {
             model,
-            language_hint: language.map(ToString::to_string),
-        },
-        cues,
-    ))
+            language_hint,
+        }
+    } else {
+        SourceIdentity::Cloud {
+            provider: provider.id.to_string(),
+            model,
+            language_hint,
+        }
+    };
+    Ok((source, cues))
 }
 
 /// Convert backend output entries to validated caption cues, sorted by start
@@ -1341,6 +1369,7 @@ fn write_transcript(
     let source = &record.identity.source;
     let cues = &record.cues;
     let normalization = &record.normalization;
+    let cloud_source_name;
     let (
         source_name,
         engine,
@@ -1393,6 +1422,23 @@ fn write_transcript(
             None,
             None,
         ),
+        SourceIdentity::Cloud {
+            provider,
+            model,
+            language_hint,
+        } => {
+            cloud_source_name = format!("cloud-{provider}");
+            (
+                cloud_source_name.as_str(),
+                "cloud",
+                model.as_str(),
+                language_hint.as_deref(),
+                None,
+                None,
+                None,
+                None,
+            )
+        }
     };
     let rendered = match format {
         // srt cannot carry metadata; it stays plain cues in every mode.
@@ -1501,6 +1547,14 @@ fn source_summary_line(source: &SourceIdentity, video_id: &str, cue_count: usize
             ..
         } => format!(
             "source: cloud-voxtral, video: {video_id}, model: {model}, language: {}, cues: {cue_count}",
+            language_hint.as_deref().unwrap_or("unknown")
+        ),
+        SourceIdentity::Cloud {
+            provider,
+            model,
+            language_hint,
+        } => format!(
+            "source: cloud-{provider}, video: {video_id}, model: {model}, language: {}, cues: {cue_count}",
             language_hint.as_deref().unwrap_or("unknown")
         ),
     }
@@ -1697,6 +1751,8 @@ mod tests {
             false,
             Engine::Whisper,
             None,
+            crate::cli::Provider::Mistral,
+            None,
             false,
             crate::cli::GpuBackend::Auto,
         )
@@ -1759,6 +1815,8 @@ mod tests {
                     cookie_file_identity: None,
                     engine: Engine::Whisper,
                     voxtral_model: None,
+                    cloud_provider: None,
+                    cloud_model: None,
                 },
                 source,
             },
@@ -2035,6 +2093,51 @@ mod tests {
         assert!(txt.contains("language: null"), "{txt}");
         assert!(txt.contains("hello"), "{txt}");
         assert!(!txt.contains("speaker1"), "{txt}");
+    }
+
+    #[test]
+    fn write_transcript_renders_an_openrouter_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = test_record(SourceIdentity::Cloud {
+            provider: "openrouter".to_string(),
+            model: "openai/whisper-large-v3-turbo".to_string(),
+            language_hint: Some("en".to_string()),
+        });
+        let json_path = dir.path().join("out.json");
+        write_transcript(
+            "https://youtu.be/dQw4w9WgXcQ",
+            "dQw4w9WgXcQ",
+            "json",
+            Some(&json_path),
+            &record,
+            false,
+        )
+        .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(json["source"], "cloud-openrouter");
+        assert_eq!(json["engine"], "cloud");
+        assert_eq!(json["model"], "openai/whisper-large-v3-turbo");
+        assert_eq!(json["language"], "en");
+        let line = source_summary_line(&record.identity.source, "dQw4w9WgXcQ", 1);
+        assert!(line.starts_with("source: cloud-openrouter,"), "{line}");
+    }
+
+    #[test]
+    fn engine_cloud_aborts_with_cloud_kind_and_no_fallback_on_error() {
+        let mut local_calls = 0;
+        let error = transcribe_with_selected_engine(
+            ResolvedEngine::Cloud,
+            || Err(anyhow!("offline mock cloud failure")),
+            || {
+                local_calls += 1;
+                Ok(local_source())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(local_calls, 0, "explicit cloud must not fall back");
+        assert_eq!(failure_kind(&error), Some(YouTubeErrorKind::Cloud));
+        assert!(format!("{error:#}").contains("Cloud transcription failed"));
     }
 
     #[test]

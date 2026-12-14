@@ -51,6 +51,8 @@ fn polyscribe_cmd() -> Command {
     )
     .env_remove("MISTRAL_API_KEY")
     .env_remove("POLYSCRIBE_MISTRAL_TOKEN_FILE")
+    .env_remove("OPENROUTER_API_KEY")
+    .env_remove("POLYSCRIBE_OPENROUTER_TOKEN_FILE")
     // Never read a key from the system keyring of this machine.
     .env("POLYSCRIBE_NO_KEYRING", "1");
     cmd

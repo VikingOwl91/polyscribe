@@ -149,7 +149,16 @@ impl ConfigService {
 pub enum ConfigEngine {
     Whisper,
     VoxtralCloud,
+    Cloud,
     Auto,
+}
+
+/// Cloud provider of `engine = "cloud"` in `config.toml`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigCloudProvider {
+    Mistral,
+    Openrouter,
 }
 
 /// Whisper GPU backend selection in `config.toml`.
@@ -171,6 +180,11 @@ pub struct Config {
     pub gpu_backend: Option<ConfigGpuBackend>,
     pub language: Option<String>,
     pub voxtral_model: Option<String>,
+    /// Provider of `engine = "cloud"` (default `mistral`).
+    pub provider: Option<ConfigCloudProvider>,
+    /// Model id of `engine = "cloud"`. It belongs to `provider`: a run
+    /// with another provider on the command line does not use it.
+    pub model: Option<String>,
 }
 
 #[cfg(test)]
@@ -247,6 +261,8 @@ engine = "auto"
 gpu_backend = "cpu"
 language = "de"
 voxtral_model = "voxtral-mini-latest"
+provider = "openrouter"
+model = "openai/whisper-large-v3-turbo"
 "#,
         )
         .unwrap();
@@ -258,6 +274,8 @@ voxtral_model = "voxtral-mini-latest"
         assert_eq!(cfg.gpu_backend, Some(ConfigGpuBackend::Cpu));
         assert_eq!(cfg.language.as_deref(), Some("de"));
         assert_eq!(cfg.voxtral_model.as_deref(), Some("voxtral-mini-latest"));
+        assert_eq!(cfg.provider, Some(ConfigCloudProvider::Openrouter));
+        assert_eq!(cfg.model.as_deref(), Some("openai/whisper-large-v3-turbo"));
     }
 
     #[test]
@@ -270,6 +288,10 @@ voxtral_model = "voxtral-mini-latest"
         let bad_enum = dir.path().join("bad_enum.toml");
         std::fs::write(&bad_enum, "engine = \"gpt\"\n").unwrap();
         assert!(ConfigService::load_from(&bad_enum).is_err());
+
+        let bad_provider = dir.path().join("bad_provider.toml");
+        std::fs::write(&bad_provider, "provider = \"openai\"\n").unwrap();
+        assert!(ConfigService::load_from(&bad_provider).is_err());
     }
 
     #[test]

@@ -34,14 +34,17 @@ impl From<GpuBackend> for polyscribe_core::backend::BackendKind {
 
 /// The transcription engine. `whisper` is the local default; the `voxtral-*`
 /// engine transcribes with Mistral's Voxtral models through the Mistral cloud
-/// API (`voxtral-cloud`, needs a Mistral API key). `auto` uses the cloud only
-/// when the `mistral_token` file is configured (the `MISTRAL_API_KEY` env var
-/// alone does not activate it), otherwise the local whisper engine.
+/// API (`voxtral-cloud`, needs a Mistral API key). `cloud` uploads to the
+/// provider chosen with `--provider` (`mistral` or `openrouter`). `auto` uses
+/// the Mistral cloud only when the `mistral_token` file is configured (the
+/// `MISTRAL_API_KEY` env var alone does not activate it), otherwise the local
+/// whisper engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Engine {
     Whisper,
     VoxtralCloud,
+    Cloud,
     Auto,
 }
 
@@ -60,24 +63,79 @@ impl From<polyscribe_core::config::ConfigEngine> for Engine {
         match value {
             polyscribe_core::config::ConfigEngine::Whisper => Self::Whisper,
             polyscribe_core::config::ConfigEngine::VoxtralCloud => Self::VoxtralCloud,
+            polyscribe_core::config::ConfigEngine::Cloud => Self::Cloud,
             polyscribe_core::config::ConfigEngine::Auto => Self::Auto,
         }
     }
 }
 
-/// A cloud provider whose API key `polyscribe key` manages.
+/// A cloud provider: `--provider` of `--engine cloud`, and whose API key
+/// `polyscribe key` manages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum KeyProvider {
-    /// Mistral (engine `voxtral-cloud`)
+pub enum Provider {
+    /// Mistral (Voxtral models)
     Mistral,
+    /// OpenRouter (transcription models of many providers)
+    Openrouter,
 }
 
-impl KeyProvider {
+impl Provider {
     pub fn preset(self) -> &'static polyscribe_core::cloud::CloudProvider {
         match self {
             Self::Mistral => &polyscribe_core::cloud::MISTRAL,
+            Self::Openrouter => &polyscribe_core::cloud::OPENROUTER,
         }
     }
+}
+
+impl From<polyscribe_core::config::ConfigCloudProvider> for Provider {
+    fn from(value: polyscribe_core::config::ConfigCloudProvider) -> Self {
+        match value {
+            polyscribe_core::config::ConfigCloudProvider::Mistral => Self::Mistral,
+            polyscribe_core::config::ConfigCloudProvider::Openrouter => Self::Openrouter,
+        }
+    }
+}
+
+/// `--provider` and `--model` choose the cloud of `--engine cloud` only.
+/// With another engine they would be dropped without a word (and with
+/// `voxtral-cloud` and `--yes` the audio would go to Mistral although the
+/// command line names another provider), so that is an error. Their
+/// `config.toml` counterparts are defaults and stay unused silently.
+pub fn check_cloud_flags(
+    engine: Engine,
+    provider: Option<Provider>,
+    model: Option<&str>,
+) -> anyhow::Result<()> {
+    if engine != Engine::Cloud && (provider.is_some() || model.is_some()) {
+        anyhow::bail!(
+            "--provider and --model only apply to --engine cloud (use --voxtral-model with voxtral-cloud)"
+        );
+    }
+    Ok(())
+}
+
+/// The provider and model of `--engine cloud`: the command line first, then
+/// `config.toml`, then Mistral with its default model. The model from
+/// `config.toml` belongs to the provider there, so a run with another
+/// provider on the command line does not send it (a Mistral model id would
+/// be wrong at OpenRouter and the other way round).
+pub fn resolve_cloud_choice(
+    provider: Option<Provider>,
+    model: Option<String>,
+    config: &polyscribe_core::config::Config,
+) -> (Provider, Option<String>) {
+    let config_provider = config
+        .provider
+        .map(Provider::from)
+        .unwrap_or(Provider::Mistral);
+    let provider = provider.unwrap_or(config_provider);
+    let model = model.or_else(|| {
+        (provider == config_provider)
+            .then(|| config.model.clone())
+            .flatten()
+    });
+    (provider, model)
 }
 
 #[derive(Debug, Subcommand)]
@@ -85,9 +143,9 @@ pub enum KeyCmd {
     /// Store a provider's API key in the system keyring. The key is read
     /// from a hidden prompt, or from the first line of stdin when stdin is
     /// not a terminal; it is never taken from the command line.
-    Set { provider: KeyProvider },
+    Set { provider: Provider },
     /// Remove a provider's API key from the system keyring
-    Rm { provider: KeyProvider },
+    Rm { provider: Provider },
     /// Show where each provider's API key comes from (never the key)
     Status,
 }
@@ -156,7 +214,8 @@ pub enum Commands {
         set_speaker_names: bool,
 
         /// Transcription engine: whisper (local), voxtral-cloud (Mistral
-        /// cloud API, uploads the audio, needs a Mistral API key), or auto
+        /// cloud API, uploads the audio, needs a Mistral API key), cloud
+        /// (uploads the audio to --provider, needs its API key), or auto
         /// (voxtral-cloud only when the mistral_token file is configured,
         /// else local whisper; cloud failures fall back to local whisper).
         /// Defaults to config.toml `engine` or `whisper`.
@@ -168,8 +227,21 @@ pub enum Commands {
         #[arg(long)]
         voxtral_model: Option<String>,
 
-        /// Acknowledge that voxtral-cloud uploads audio to the Mistral API;
-        /// suppresses the one-time warning (or set POLYSCRIBE_CLOUD_OK=1).
+        /// Cloud provider of --engine cloud. Defaults to config.toml
+        /// `provider` or `mistral`.
+        #[arg(long, value_enum)]
+        provider: Option<Provider>,
+
+        /// Model id of --engine cloud, as the provider names it (for
+        /// OpenRouter e.g. openai/whisper-large-v3-turbo, the default).
+        /// Defaults to config.toml `model` when that belongs to the same
+        /// provider, else the provider's default.
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Acknowledge that the cloud engines upload audio (voxtral-cloud to
+        /// Mistral, cloud to the chosen provider); suppresses the one-time
+        /// warning (or set POLYSCRIBE_CLOUD_OK=1).
         #[arg(long, default_value_t = false)]
         yes: bool,
 
@@ -300,6 +372,7 @@ pub enum Commands {
         /// Transcription engine: whisper (local: the optional POLYSCRIBE_VOXTRAL
         /// wrapper, then local Whisper), voxtral-cloud (Mistral cloud API,
         /// uploads the downloaded audio, needs a Mistral API key, no fallback),
+        /// cloud (uploads the downloaded audio to --provider, no fallback),
         /// or auto (voxtral-cloud only when the mistral_token file is
         /// configured, with a local fallback on cloud errors; else the local
         /// path directly). Defaults to config.toml `engine` or `whisper`.
@@ -311,8 +384,21 @@ pub enum Commands {
         #[arg(long)]
         voxtral_model: Option<String>,
 
-        /// Acknowledge that voxtral-cloud uploads audio to the Mistral API;
-        /// suppresses the one-time warning (or set POLYSCRIBE_CLOUD_OK=1).
+        /// Cloud provider of --engine cloud. Defaults to config.toml
+        /// `provider` or `mistral`.
+        #[arg(long, value_enum)]
+        provider: Option<Provider>,
+
+        /// Model id of --engine cloud, as the provider names it (for
+        /// OpenRouter e.g. openai/whisper-large-v3-turbo, the default).
+        /// Defaults to config.toml `model` when that belongs to the same
+        /// provider, else the provider's default.
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Acknowledge that the cloud engines upload audio (voxtral-cloud to
+        /// Mistral, cloud to the chosen provider); suppresses the one-time
+        /// warning (or set POLYSCRIBE_CLOUD_OK=1).
         #[arg(long, default_value_t = false)]
         yes: bool,
 
@@ -452,7 +538,7 @@ mod tests {
 
     #[test]
     fn test_engine_values() {
-        for value in ["whisper", "voxtral-cloud", "auto"] {
+        for value in ["whisper", "voxtral-cloud", "cloud", "auto"] {
             let cli = Cli::try_parse_from([
                 "polyscribe",
                 "transcribe",
@@ -478,6 +564,7 @@ mod tests {
             match value {
                 "whisper" => assert_eq!(engine, Some(Engine::Whisper)),
                 "voxtral-cloud" => assert_eq!(engine, Some(Engine::VoxtralCloud)),
+                "cloud" => assert_eq!(engine, Some(Engine::Cloud)),
                 "auto" => assert_eq!(engine, Some(Engine::Auto)),
                 _ => unreachable!(),
             }
@@ -686,5 +773,96 @@ mod tests {
         Cli::try_parse_from(["polyscribe", "completions", "bash"]).unwrap();
         Cli::try_parse_from(["polyscribe", "man"]).unwrap();
         assert!(Cli::try_parse_from(["polyscribe", "completions", "nope"]).is_err());
+    }
+
+    #[test]
+    fn test_provider_and_model_parse_on_transcribe_and_youtube() {
+        for args in [
+            &["transcribe", "--engine", "cloud", "a.wav"][..],
+            &[
+                "youtube",
+                "--engine",
+                "cloud",
+                "https://youtu.be/dQw4w9WgXcQ",
+            ][..],
+        ] {
+            let mut full = vec!["polyscribe"];
+            full.extend_from_slice(args);
+            full.extend_from_slice(&["--provider", "openrouter", "--model", "openai/whisper-1"]);
+            let cli = Cli::try_parse_from(full).unwrap();
+            let (provider, model) = match cli.command {
+                Commands::Transcribe {
+                    provider, model, ..
+                }
+                | Commands::YouTube {
+                    provider, model, ..
+                } => (provider, model),
+                _ => panic!("unexpected command"),
+            };
+            assert_eq!(provider, Some(Provider::Openrouter));
+            assert_eq!(model.as_deref(), Some("openai/whisper-1"));
+        }
+        assert!(
+            Cli::try_parse_from(["polyscribe", "transcribe", "--provider", "openai", "a.wav"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_config_model_belongs_to_the_config_provider() {
+        use polyscribe_core::config::{Config, ConfigCloudProvider};
+        let config = Config {
+            provider: Some(ConfigCloudProvider::Openrouter),
+            model: Some("openai/whisper-large-v3".to_string()),
+            ..Config::default()
+        };
+        // Nothing on the command line: provider and model from the config.
+        assert_eq!(
+            resolve_cloud_choice(None, None, &config),
+            (
+                Provider::Openrouter,
+                Some("openai/whisper-large-v3".to_string())
+            )
+        );
+        // Another provider on the command line: the config model is not
+        // sent there, the provider default applies.
+        assert_eq!(
+            resolve_cloud_choice(Some(Provider::Mistral), None, &config),
+            (Provider::Mistral, None)
+        );
+        // A model on the command line always wins.
+        assert_eq!(
+            resolve_cloud_choice(Some(Provider::Mistral), Some("m".to_string()), &config),
+            (Provider::Mistral, Some("m".to_string()))
+        );
+        // No provider anywhere: Mistral, and a config model belongs to it.
+        let mistral_model = Config {
+            model: Some("voxtral-small-transcribe-3".to_string()),
+            ..Config::default()
+        };
+        assert_eq!(
+            resolve_cloud_choice(None, None, &mistral_model),
+            (
+                Provider::Mistral,
+                Some("voxtral-small-transcribe-3".to_string())
+            )
+        );
+        assert_eq!(
+            resolve_cloud_choice(Some(Provider::Openrouter), None, &mistral_model),
+            (Provider::Openrouter, None)
+        );
+    }
+
+    #[test]
+    fn test_provider_and_model_need_the_cloud_engine() {
+        assert!(check_cloud_flags(Engine::Cloud, Some(Provider::Openrouter), Some("m")).is_ok());
+        assert!(check_cloud_flags(Engine::Whisper, None, None).is_ok());
+        for engine in [Engine::Whisper, Engine::VoxtralCloud, Engine::Auto] {
+            let msg = check_cloud_flags(engine, Some(Provider::Openrouter), None)
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains("--engine cloud"), "{msg}");
+            assert!(check_cloud_flags(engine, None, Some("m")).is_err());
+        }
     }
 }

@@ -54,7 +54,9 @@ fn polyscribe_cmd() -> Command {
     // token file.
     .env("POLYSCRIBE_NO_KEYRING", "1")
     .env_remove("MISTRAL_API_KEY")
-    .env_remove("POLYSCRIBE_MISTRAL_TOKEN_FILE");
+    .env_remove("POLYSCRIBE_MISTRAL_TOKEN_FILE")
+    .env_remove("OPENROUTER_API_KEY")
+    .env_remove("POLYSCRIBE_OPENROUTER_TOKEN_FILE");
     cmd
 }
 
@@ -742,4 +744,43 @@ fn ffmpeg_stderr_controls_are_escaped_in_terminal_diagnostics() {
         stderr.contains("\\u{1b}]52;c;aGVsbG8=\\u{7}"),
         "escaped ffmpeg diagnostic missing: {stderr:?}"
     );
+}
+
+#[test]
+fn provider_without_the_cloud_engine_is_refused_before_any_work() {
+    for args in [
+        &[
+            "transcribe",
+            "--provider",
+            "openrouter",
+            "--language",
+            "en",
+            "missing.wav",
+        ][..],
+        &[
+            "transcribe",
+            "--engine",
+            "voxtral-cloud",
+            "--model",
+            "openai/whisper-large-v3-turbo",
+            "--yes",
+            "--language",
+            "en",
+            "missing.wav",
+        ][..],
+        &[
+            "youtube",
+            "--provider",
+            "openrouter",
+            "https://youtu.be/dQw4w9WgXcQ",
+        ][..],
+    ] {
+        let out = polyscribe_cmd().args(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--provider and --model only apply to --engine cloud"),
+            "{args:?}: {stderr}"
+        );
+    }
 }

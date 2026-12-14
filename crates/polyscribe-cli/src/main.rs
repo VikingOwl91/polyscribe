@@ -124,6 +124,8 @@ fn main() -> Result<()> {
             set_speaker_names,
             engine,
             voxtral_model,
+            provider,
+            model,
             yes,
             gpu_backend,
             gpu_layers,
@@ -136,6 +138,8 @@ fn main() -> Result<()> {
             let gpu_backend = gpu_backend
                 .or_else(|| config.gpu_backend.map(cli::GpuBackend::from))
                 .unwrap_or(cli::GpuBackend::Auto);
+            cli::check_cloud_flags(engine, provider, model.as_deref())?;
+            let (provider, model) = cli::resolve_cloud_choice(provider, model, &config);
             let language = language.or(config.language);
             let voxtral_model = voxtral_model.or(config.voxtral_model);
             transcribe::run(transcribe::TranscribeArgs {
@@ -146,6 +150,8 @@ fn main() -> Result<()> {
                 set_speaker_names,
                 engine,
                 voxtral_model,
+                provider,
+                model,
                 yes,
                 gpu_backend,
                 gpu_layers,
@@ -726,6 +732,8 @@ fn main() -> Result<()> {
             no_frontmatter,
             engine,
             voxtral_model,
+            provider,
+            model,
             yes,
             gpu_backend,
         } => {
@@ -736,6 +744,8 @@ fn main() -> Result<()> {
             let gpu_backend = gpu_backend
                 .or_else(|| config.gpu_backend.map(cli::GpuBackend::from))
                 .unwrap_or(cli::GpuBackend::Auto);
+            cli::check_cloud_flags(engine, provider, model.as_deref())?;
+            let (provider, model) = cli::resolve_cloud_choice(provider, model, &config);
             let language = language.or(config.language);
             let voxtral_model = voxtral_model.or(config.voxtral_model);
             youtube::run(
@@ -752,6 +762,8 @@ fn main() -> Result<()> {
                 no_frontmatter,
                 engine,
                 voxtral_model,
+                provider,
+                model,
                 yes,
                 gpu_backend,
             )

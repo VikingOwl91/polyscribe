@@ -10,7 +10,7 @@ use clap::ValueEnum;
 use polyscribe_core::cloud::{CloudProvider, KeySource};
 use polyscribe_core::ui;
 
-use crate::cli::{KeyCmd, KeyProvider};
+use crate::cli::{KeyCmd, Provider};
 
 pub fn run(cmd: KeyCmd) -> Result<()> {
     match cmd {
@@ -92,7 +92,7 @@ fn remove(provider: &CloudProvider) -> Result<()> {
 
 /// One line per provider on stdout: which source the key would come from.
 fn status() -> Result<()> {
-    for provider in KeyProvider::value_variants() {
+    for provider in Provider::value_variants() {
         let preset = provider.preset();
         let source = match preset.key_source()? {
             Some(KeySource::Env(var)) => format!("environment variable {var}"),

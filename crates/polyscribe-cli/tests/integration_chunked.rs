@@ -43,6 +43,8 @@ fn transcribe(input: &Path) -> Output {
         .env("POLYSCRIBE_NO_KEYRING", "1")
         .env_remove("MISTRAL_API_KEY")
         .env_remove("POLYSCRIBE_MISTRAL_TOKEN_FILE")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("POLYSCRIBE_OPENROUTER_TOKEN_FILE")
         .args(["--no-interaction", "--no-progress", "transcribe"])
         .arg(input)
         .args(["--language", "en", "-o"])

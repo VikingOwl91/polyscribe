@@ -22,7 +22,9 @@ fn key_command(config: &Path, args: &[&str]) -> Command {
         .env("HOME", config)
         .env("POLYSCRIBE_NO_KEYRING", "1")
         .env_remove("MISTRAL_API_KEY")
-        .env_remove("POLYSCRIBE_MISTRAL_TOKEN_FILE");
+        .env_remove("POLYSCRIBE_MISTRAL_TOKEN_FILE")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("POLYSCRIBE_OPENROUTER_TOKEN_FILE");
     command
 }
 
@@ -51,6 +53,10 @@ fn status_names_the_winning_source_and_never_the_key() {
     let stdout = String::from_utf8_lossy(&none.stdout);
     assert!(
         stdout.contains("mistral: no key (store one with `polyscribe key set mistral`)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("openrouter: no key (store one with `polyscribe key set openrouter`)"),
         "{stdout}"
     );
 

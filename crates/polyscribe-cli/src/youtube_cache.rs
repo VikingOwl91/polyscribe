@@ -41,6 +41,14 @@ pub struct RequestKey {
     /// cloud requests with different models never share a cache entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voxtral_model: Option<String>,
+    /// Provider id of `--engine cloud`; `None` for every other engine, so
+    /// their keys stay as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_provider: Option<String>,
+    /// The model of `--engine cloud` as resolved from `--model` and
+    /// `config.toml` (not the provider default); `None` for other engines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +70,13 @@ pub enum SourceIdentity {
     /// and no token-file path or content: only the model id and the language
     /// hint that were sent with the request.
     CloudVoxtral {
+        model: String,
+        language_hint: Option<String>,
+    },
+    /// Produced by `--engine cloud` with a provider other than Mistral.
+    /// Like `CloudVoxtral`, it carries no API key and no token-file path.
+    Cloud {
+        provider: String,
         model: String,
         language_hint: Option<String>,
     },
@@ -470,6 +485,18 @@ fn validate_source_identity(source: &SourceIdentity) -> Result<()> {
                 bail!("cache cloud identity is invalid");
             }
         }
+        SourceIdentity::Cloud {
+            provider,
+            model,
+            language_hint,
+        } => {
+            if polyscribe_core::cloud::provider_by_id(provider).is_none()
+                || !valid_text(model, 256)
+                || !valid_language(language_hint)
+            {
+                bail!("cache cloud identity is invalid");
+            }
+        }
     }
     Ok(())
 }
@@ -790,6 +817,8 @@ mod tests {
             cookie_file_identity: None,
             engine,
             voxtral_model: None,
+            cloud_provider: None,
+            cloud_model: None,
         }
     }
 
@@ -1365,6 +1394,49 @@ mod tests {
             cache.lookup(&whisper_request).unwrap(),
             Lookup::Hit(_)
         ));
+    }
+
+    #[test]
+    fn non_cloud_requests_serialize_without_the_cloud_engine_fields() {
+        // Requests of the other engines keep their serialized key, so their
+        // cache entries still hit after the `cloud` engine was added.
+        let mut voxtral = request("dQw4w9WgXcQ");
+        voxtral.engine = crate::cli::Engine::VoxtralCloud;
+        voxtral.voxtral_model = Some("voxtral-mini-transcribe-3".to_string());
+        for key in [request("dQw4w9WgXcQ"), voxtral] {
+            let serialized = serde_json::to_string(&key).unwrap();
+            assert!(!serialized.contains("cloud_provider"), "{serialized}");
+            assert!(!serialized.contains("cloud_model"), "{serialized}");
+        }
+
+        let mut openrouter = request("dQw4w9WgXcQ");
+        openrouter.engine = crate::cli::Engine::Cloud;
+        openrouter.cloud_provider = Some("openrouter".to_string());
+        let mut mistral = openrouter.clone();
+        mistral.cloud_provider = Some("mistral".to_string());
+        assert_ne!(
+            digest_json(&openrouter).unwrap(),
+            digest_json(&mistral).unwrap()
+        );
+        let mut other_model = openrouter.clone();
+        other_model.cloud_model = Some("openai/whisper-large-v3".to_string());
+        assert_ne!(
+            digest_json(&openrouter).unwrap(),
+            digest_json(&other_model).unwrap()
+        );
+    }
+
+    #[test]
+    fn cloud_identity_needs_a_known_provider() {
+        let identity = |provider: &str| SourceIdentity::Cloud {
+            provider: provider.to_string(),
+            model: "openai/whisper-large-v3-turbo".to_string(),
+            language_hint: Some("en".to_string()),
+        };
+        assert!(validate_source_identity(&identity("openrouter")).is_ok());
+        assert!(validate_source_identity(&identity("somewhere-else")).is_err());
+        let serialized = serde_json::to_string(&identity("openrouter")).unwrap();
+        assert!(serialized.contains(r#""source":"cloud""#), "{serialized}");
     }
 
     #[test]

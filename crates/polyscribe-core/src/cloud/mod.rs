@@ -3,8 +3,8 @@
 //! Cloud transcription engine: uploads audio to a hosted transcription API
 //! (`POST .../v1/audio/transcriptions`, multipart with segment timestamps).
 //! What differs between the services it talks to (endpoint, API key source,
-//! extra form fields, the names in messages) is a [`CloudProvider`] preset;
-//! the only preset so far is [`MISTRAL`] (Voxtral).
+//! extra form fields, the names in messages) is a [`CloudProvider`] preset:
+//! [`MISTRAL`] (Voxtral) and [`OPENROUTER`].
 //!
 //! The audio is decoded locally in windows (the same `chunked` module the
 //! whisper pipeline uses), every window is encoded as a small WAV file and
@@ -27,7 +27,7 @@ mod keyring;
 mod provider;
 
 pub use keyring::{ENV_NO_KEYRING, KeyringError};
-pub use provider::{CloudProvider, KeySource, MISTRAL};
+pub use provider::{CloudProvider, KeySource, MISTRAL, OPENROUTER, PROVIDERS, provider_by_id};
 
 use std::env;
 use std::path::Path;
@@ -71,6 +71,9 @@ pub struct CloudBackend {
     endpoint: String,
     client: Client,
     retry_base: Duration,
+    /// Set after the API refused the provider's optional extra fields once;
+    /// later chunks are sent without them.
+    extra_fields_dropped: AtomicBool,
 }
 
 impl CloudBackend {
@@ -101,6 +104,7 @@ impl CloudBackend {
             endpoint: endpoint.into(),
             client,
             retry_base: RETRY_BASE,
+            extra_fields_dropped: AtomicBool::new(false),
         })
     }
 
@@ -121,8 +125,11 @@ impl CloudBackend {
         loop {
             attempt += 1;
             let mut form = multipart::Form::new().text("model", self.model.clone());
-            for (name, value) in self.provider.extra_fields {
-                form = form.text(*name, *value);
+            let send_extra_fields = !self.extra_fields_dropped.load(Ordering::SeqCst);
+            if send_extra_fields {
+                for (name, value) in self.provider.extra_fields {
+                    form = form.text(*name, *value);
+                }
             }
             if let Some(lang) = language {
                 form = form.text("language", lang.to_string());
@@ -166,6 +173,24 @@ impl CloudBackend {
                 status.as_u16(),
                 scrub(&body, api_key)
             );
+            if status.as_u16() == 400
+                && send_extra_fields
+                && self.provider.extra_fields_optional
+                && !self.provider.extra_fields.is_empty()
+            {
+                // Models without timestamps refuse the timestamp fields; the
+                // transcript then gets the chunk bounds as its times.
+                self.extra_fields_dropped.store(true, Ordering::SeqCst);
+                crate::dlog!(1, "{message}");
+                crate::ui::warn(format!(
+                    "{} refused the timestamp fields for model {} (HTTP 400). Sending the \
+                     remaining audio without them: each chunk becomes one entry with the \
+                     chunk bounds as its times.",
+                    self.provider.name, self.model
+                ));
+                attempt = 0;
+                continue;
+            }
             let retryable = status.as_u16() == 429 || status.is_server_error();
             if retryable && attempt <= MAX_RETRIES {
                 let backoff = (self.retry_base * 2u32.pow(attempt - 1)).min(RETRY_CAP);
@@ -207,7 +232,7 @@ impl TranscribeBackend for CloudBackend {
         progress: Option<&(dyn Fn(i32) + Send + Sync)>,
     ) -> Result<Vec<OutputEntry>> {
         let api_key = self.provider.api_key()?;
-        warn_cloud_upload_once(self.provider);
+        warn_cloud_upload_once(self.provider, &self.model);
 
         let report = |p: i32| {
             if let Some(cb) = progress {
@@ -264,19 +289,35 @@ pub fn set_cloud_consent(granted: bool) {
 
 /// Write the one-line data-protection warning before the first upload of a
 /// run, unless it was suppressed.
-fn warn_cloud_upload_once(provider: &CloudProvider) {
+fn warn_cloud_upload_once(provider: &CloudProvider, model: &str) {
     if cloud_consent_given() {
         return;
     }
     if CLOUD_WARNED.swap(true, Ordering::SeqCst) {
         return;
     }
-    crate::ui::warn(format!(
-        "Uploading audio to the {} cloud API ({}) for transcription. \
+    crate::ui::warn(upload_warning(provider, model));
+}
+
+/// The upload warning. A routing provider passes the audio on to the
+/// provider of the model, named by the model id prefix (`fish-audio/...`).
+fn upload_warning(provider: &CloudProvider, model: &str) -> String {
+    let forwarded = if provider.routes_to_model_providers {
+        let upstream = model
+            .split_once('/')
+            .map(|(prefix, _)| prefix)
+            .filter(|prefix| !prefix.is_empty())
+            .unwrap_or("the provider of the model");
+        format!(", which passes it on to {upstream},")
+    } else {
+        String::new()
+    };
+    format!(
+        "Uploading audio to the {} cloud API ({}){forwarded} for transcription. \
          Suppress this warning with --yes or {ENV_CLOUD_OK}=1.",
         provider.name,
         provider.host()
-    ));
+    )
 }
 
 /// The response of `POST /v1/audio/transcriptions`. Only the fields PolyScribe
@@ -449,6 +490,7 @@ mod tests {
                 recorded.lock().unwrap().push(request);
                 let reason = match status {
                     200 => "OK",
+                    400 => "Bad Request",
                     401 => "Unauthorized",
                     429 => "Too Many Requests",
                     _ => "Internal Server Error",
@@ -503,8 +545,15 @@ mod tests {
     }
 
     fn test_backend(endpoint: &str) -> CloudBackend {
-        let mut backend =
-            CloudBackend::with_endpoint(&MISTRAL, MISTRAL.default_model, endpoint).unwrap();
+        test_backend_for(&MISTRAL, MISTRAL.default_model, endpoint)
+    }
+
+    fn test_backend_for(
+        provider: &'static CloudProvider,
+        model: &str,
+        endpoint: &str,
+    ) -> CloudBackend {
+        let mut backend = CloudBackend::with_endpoint(provider, model, endpoint).unwrap();
         // Keep the retry tests fast.
         backend.retry_base = Duration::from_millis(1);
         backend
@@ -560,6 +609,147 @@ mod tests {
         assert!(body.contains("chunk_0001.wav"), "{body}");
         assert!(body.contains("audio/wav"), "{body}");
         assert!(body.contains("wav-bytes"), "{body}");
+        // Mistral's wire format has no OpenAI-style fields.
+        assert!(!body.contains("verbose_json"), "{body}");
+        assert!(!body.contains("timestamp_granularities[]"), "{body}");
+    }
+
+    /// The values of the multipart fields with this name, in order.
+    fn form_values(body: &[u8], name: &str) -> Vec<String> {
+        let body = String::from_utf8_lossy(body);
+        let marker = format!("name=\"{name}\"\r\n\r\n");
+        body.match_indices(&marker)
+            .map(|(at, _)| {
+                let rest = &body[at + marker.len()..];
+                rest[..rest.find("\r\n").unwrap_or(rest.len())].to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_openrouter_request_uses_the_openai_fields() {
+        let (endpoint, requests) = spawn_mock(vec![Reply::Static(200, ok_body())]);
+        let model = "fish-audio/transcribe-2-pro:free";
+        let backend = test_backend_for(&OPENROUTER, model, &endpoint);
+        backend
+            .upload_chunk(TEST_KEY, b"wav-bytes", "chunk_0001.wav", Some("de"))
+            .unwrap();
+        let recorded = requests.lock().unwrap();
+        let head = recorded[0].head.to_ascii_lowercase();
+        assert!(
+            head.contains("authorization: bearer test-secret-key-123"),
+            "{head}"
+        );
+        let body = &recorded[0].body;
+        assert_eq!(form_values(body, "model"), [model]);
+        assert_eq!(form_values(body, "response_format"), ["verbose_json"]);
+        assert_eq!(form_values(body, "timestamp_granularities[]"), ["segment"]);
+        assert_eq!(form_values(body, "language"), ["de"]);
+    }
+
+    #[test]
+    fn test_openrouter_400_drops_the_timestamp_fields_for_the_rest_of_the_run() {
+        let (endpoint, requests) = spawn_mock(vec![
+            Reply::Static(
+                400,
+                r#"{"error":{"message":"response_format verbose_json is not supported"}}"#
+                    .to_string(),
+            ),
+            Reply::Static(200, r#"{"text":" plain text "}"#.to_string()),
+            Reply::Static(200, r#"{"text":"second"}"#.to_string()),
+        ]);
+        let backend = test_backend_for(&OPENROUTER, "openai/gpt-4o-transcribe", &endpoint);
+        let first = backend
+            .upload_chunk(TEST_KEY, b"x", "chunk_0001.wav", None)
+            .unwrap();
+        // No segments: the text gets the chunk bounds.
+        let entries = map_response(&first, &window(0, 480_000), "");
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].start, entries[0].end), (0.0, 30.0));
+        assert_eq!(entries[0].text, "plain text");
+        backend
+            .upload_chunk(TEST_KEY, b"x", "chunk_0002.wav", None)
+            .unwrap();
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(
+            form_values(&recorded[0].body, "response_format"),
+            ["verbose_json"]
+        );
+        for request in &recorded[1..] {
+            assert!(form_values(&request.body, "response_format").is_empty());
+            assert!(form_values(&request.body, "timestamp_granularities[]").is_empty());
+        }
+    }
+
+    #[test]
+    fn test_a_second_400_is_reported_and_not_retried() {
+        let (endpoint, requests) = spawn_mock(vec![
+            Reply::Static(400, "bad fields".to_string()),
+            Reply::Static(400, "bad model".to_string()),
+            Reply::Static(200, ok_body()),
+        ]);
+        let backend = test_backend_for(&OPENROUTER, "nope/model", &endpoint);
+        let msg = format!(
+            "{:#}",
+            backend
+                .upload_chunk(TEST_KEY, b"x", "chunk_0001.wav", None)
+                .unwrap_err()
+        );
+        assert!(
+            msg.contains("OpenRouter API error: HTTP 400 bad model"),
+            "{msg}"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_mistral_400_is_not_retried() {
+        let (endpoint, requests) = spawn_mock(vec![
+            Reply::Static(400, "bad request".to_string()),
+            Reply::Static(200, ok_body()),
+        ]);
+        let backend = test_backend(&endpoint);
+        let msg = format!(
+            "{:#}",
+            backend
+                .upload_chunk(TEST_KEY, b"x", "chunk_0001.wav", None)
+                .unwrap_err()
+        );
+        assert!(msg.contains("Mistral API error: HTTP 400"), "{msg}");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_upload_warning_names_the_upstream_provider_for_openrouter() {
+        assert_eq!(
+            upload_warning(&MISTRAL, "voxtral-mini-transcribe-3"),
+            "Uploading audio to the Mistral cloud API (api.mistral.ai) for transcription. \
+             Suppress this warning with --yes or POLYSCRIBE_CLOUD_OK=1."
+        );
+        assert_eq!(
+            upload_warning(&OPENROUTER, "fish-audio/transcribe-2-pro:free"),
+            "Uploading audio to the OpenRouter cloud API (openrouter.ai), which passes it on to \
+             fish-audio, for transcription. Suppress this warning with --yes or \
+             POLYSCRIBE_CLOUD_OK=1."
+        );
+        assert!(
+            upload_warning(&OPENROUTER, "no-prefix")
+                .contains("passes it on to the provider of the model,")
+        );
+    }
+
+    #[test]
+    fn test_provider_by_id() {
+        assert_eq!(provider_by_id("mistral").unwrap().name, "Mistral");
+        assert_eq!(provider_by_id("openrouter").unwrap().name, "OpenRouter");
+        assert!(provider_by_id("other").is_none());
+        assert_eq!(
+            OPENROUTER.endpoint(),
+            "https://openrouter.ai/api/v1/audio/transcriptions"
+        );
+        assert_eq!(OPENROUTER.host(), "openrouter.ai");
     }
 
     #[test]

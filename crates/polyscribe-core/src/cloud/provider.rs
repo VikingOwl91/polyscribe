@@ -38,6 +38,13 @@ pub struct CloudProvider {
     pub key_url: &'static str,
     /// Form fields sent with every upload besides model, language and file.
     pub extra_fields: &'static [(&'static str, &'static str)],
+    /// The API answers some models' requests with HTTP 400 when they carry
+    /// `extra_fields` (models without timestamps). Then the chunk is sent
+    /// once more without them, and so is the rest of the run.
+    pub extra_fields_optional: bool,
+    /// The API routes to models of other providers: the upload warning names
+    /// the upstream provider (the model id prefix) as well.
+    pub routes_to_model_providers: bool,
 }
 
 /// Mistral's Audio Transcriptions API (Voxtral). The default model is a
@@ -60,7 +67,44 @@ pub static MISTRAL: CloudProvider = CloudProvider {
     token_file_name: "mistral_token",
     key_url: "https://console.mistral.ai",
     extra_fields: &[("timestamp_granularities", "segment")],
+    extra_fields_optional: false,
+    routes_to_model_providers: false,
 };
+
+/// OpenRouter's OpenAI-compatible transcription endpoint, which routes to
+/// the transcription models of many providers. The default model returns
+/// segment timestamps (`verbose_json` with segment granularity, per the
+/// public model list `GET /api/v1/audio/transcriptions/models`).
+///
+/// Sources (checked 2026-12):
+/// - https://openrouter.ai/docs/guides/overview/multimodal/stt
+/// - https://openrouter.ai/docs/api_reference/limits
+pub static OPENROUTER: CloudProvider = CloudProvider {
+    id: "openrouter",
+    name: "OpenRouter",
+    engine: "cloud (--provider openrouter)",
+    api_base: "https://openrouter.ai",
+    transcriptions_path: "/api/v1/audio/transcriptions",
+    default_model: "openai/whisper-large-v3-turbo",
+    env_api_key: "OPENROUTER_API_KEY",
+    env_token_file: "POLYSCRIBE_OPENROUTER_TOKEN_FILE",
+    token_file_name: "openrouter_token",
+    key_url: "https://openrouter.ai/settings/keys",
+    extra_fields: &[
+        ("response_format", "verbose_json"),
+        ("timestamp_granularities[]", "segment"),
+    ],
+    extra_fields_optional: true,
+    routes_to_model_providers: true,
+};
+
+/// Every provider preset, in the order `polyscribe key status` lists them.
+pub static PROVIDERS: [&CloudProvider; 2] = [&MISTRAL, &OPENROUTER];
+
+/// The preset with this id.
+pub fn provider_by_id(id: &str) -> Option<&'static CloudProvider> {
+    PROVIDERS.iter().copied().find(|provider| provider.id == id)
+}
 
 impl CloudProvider {
     /// URL of the transcription endpoint.
@@ -432,6 +476,54 @@ mod tests {
         }
         if let Some(v) = old_off {
             unsafe { env::set_var(keyring::ENV_NO_KEYRING, v) };
+        }
+    }
+
+    #[test]
+    fn test_openrouter_has_its_own_keyring_entry() {
+        let _guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let saved: Vec<_> = [
+            MISTRAL.env_api_key,
+            MISTRAL.env_token_file,
+            OPENROUTER.env_api_key,
+            OPENROUTER.env_token_file,
+            keyring::ENV_NO_KEYRING,
+        ]
+        .into_iter()
+        .map(|name| (name, env::var_os(name)))
+        .collect();
+        let dir = tempfile::tempdir().unwrap();
+        for (name, _) in &saved {
+            unsafe { env::remove_var(name) };
+        }
+        unsafe { env::set_var(MISTRAL.env_token_file, dir.path().join("absent_m")) };
+        unsafe { env::set_var(OPENROUTER.env_token_file, dir.path().join("absent_o")) };
+        // Leftovers of other tests in the shared mock store.
+        let _ = MISTRAL.remove_key_from_keyring();
+        let _ = OPENROUTER.remove_key_from_keyring();
+
+        OPENROUTER.store_key_in_keyring("sk-or-test").unwrap();
+        assert_eq!(OPENROUTER.key_source().unwrap(), Some(KeySource::Keyring));
+        assert_eq!(OPENROUTER.api_key().unwrap(), "sk-or-test");
+        assert_eq!(MISTRAL.key_source().unwrap(), None);
+        assert!(!MISTRAL.remove_key_from_keyring().unwrap());
+
+        unsafe { env::set_var(OPENROUTER.env_api_key, "env-or") };
+        assert_eq!(
+            OPENROUTER.key_source().unwrap(),
+            Some(KeySource::Env("OPENROUTER_API_KEY"))
+        );
+        unsafe { env::remove_var(OPENROUTER.env_api_key) };
+
+        assert!(OPENROUTER.remove_key_from_keyring().unwrap());
+        assert!(!OPENROUTER.remove_key_from_keyring().unwrap());
+        assert_eq!(OPENROUTER.key_source().unwrap(), None);
+
+        for (name, value) in saved {
+            match value {
+                Some(v) => unsafe { env::set_var(name, v) },
+                None => unsafe { env::remove_var(name) },
+            }
         }
     }
 }
