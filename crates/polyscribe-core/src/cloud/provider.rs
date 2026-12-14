@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: MIT
+
+//! Provider presets of the cloud engine: the endpoint, where the API key
+//! comes from, the extra form fields a request needs, and the names shown in
+//! messages.
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::anyhow;
+
+use super::{ENV_CLOUD_OK, cloud_consent_given};
+use crate::prelude::*;
+
+/// A cloud transcription provider.
+#[derive(Debug)]
+pub struct CloudProvider {
+    /// Provider name in messages ("Mistral").
+    pub name: &'static str,
+    /// The `--engine` value that selects this provider, named in errors.
+    pub engine: &'static str,
+    /// Base URL of the API, `https://` followed by the host.
+    pub api_base: &'static str,
+    /// Path of the transcription endpoint below `api_base`.
+    pub transcriptions_path: &'static str,
+    /// Model id used when none is configured.
+    pub default_model: &'static str,
+    /// Environment variable that holds the API key.
+    pub env_api_key: &'static str,
+    /// Environment variable that overrides the token file path.
+    pub env_token_file: &'static str,
+    /// File name of the token file in the polyscribe config directory.
+    pub token_file_name: &'static str,
+    /// Where users create an API key.
+    pub key_url: &'static str,
+    /// Form fields sent with every upload besides model, language and file.
+    pub extra_fields: &'static [(&'static str, &'static str)],
+}
+
+/// Mistral's Audio Transcriptions API (Voxtral). The default model is a
+/// file-transcription Voxtral model from the API docs (the page lists
+/// `voxtral-mini-transcribe-3` and `voxtral-small-transcribe-3`).
+///
+/// Sources (checked 2026, see the project report for the full list):
+/// - https://docs.mistral.ai/studio/audio/speech-to-text/transcribe-files
+/// - https://docs.mistral.ai/api/endpoint/audio/transcriptions
+/// - https://docs.mistral.ai/studio/audio/specs-and-limits/limits
+pub static MISTRAL: CloudProvider = CloudProvider {
+    name: "Mistral",
+    engine: "voxtral-cloud",
+    api_base: "https://api.mistral.ai",
+    transcriptions_path: "/v1/audio/transcriptions",
+    default_model: "voxtral-mini-transcribe-3",
+    env_api_key: "MISTRAL_API_KEY",
+    env_token_file: "POLYSCRIBE_MISTRAL_TOKEN_FILE",
+    token_file_name: "mistral_token",
+    key_url: "https://console.mistral.ai",
+    extra_fields: &[("timestamp_granularities", "segment")],
+};
+
+impl CloudProvider {
+    /// URL of the transcription endpoint.
+    pub fn endpoint(&self) -> String {
+        format!("{}{}", self.api_base, self.transcriptions_path)
+    }
+
+    /// Host of the API, shown in the upload warnings.
+    pub fn host(&self) -> &'static str {
+        self.api_base.trim_start_matches("https://")
+    }
+
+    /// The API key: the provider's environment variable first, then the
+    /// token file, else an actionable error. The key itself never appears in
+    /// an error message.
+    pub(super) fn api_key(&self) -> Result<String> {
+        if let Ok(key) = env::var(self.env_api_key)
+            && !key.trim().is_empty()
+        {
+            return Ok(key.trim().to_string());
+        }
+        if let Some(path) = self.token_file_path()
+            && let Some(key) = self.read_token_file(&path)?
+        {
+            return Ok(key);
+        }
+        Err(anyhow!(
+            "No {} API key found. The {} engine needs one (create it at {}): set {}, or put it \
+             in {}.",
+            self.name,
+            self.engine,
+            self.key_url,
+            self.env_api_key,
+            self.shown_token_file_path()
+        )
+        .into())
+    }
+
+    /// Path of the token file: the override variable, else the token file
+    /// name in the polyscribe config directory.
+    fn token_file_path(&self) -> Option<PathBuf> {
+        if let Some(p) = env::var_os(self.env_token_file).filter(|p| !p.is_empty()) {
+            return Some(PathBuf::from(p));
+        }
+        crate::config::ConfigService::project_dirs()
+            .map(|d| d.config_dir().join(self.token_file_name))
+    }
+
+    /// The token file path for messages, with a placeholder when there is no
+    /// config directory.
+    fn shown_token_file_path(&self) -> String {
+        self.token_file_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("<config dir>/{}", self.token_file_name))
+    }
+
+    /// Read the key from the token file. A missing file is `Ok(None)`; an
+    /// unreadable file is an error that names the path but never the content.
+    /// On Unix a file readable by group or others is reported on stderr once.
+    fn read_token_file(&self, path: &Path) -> Result<Option<String>> {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(anyhow!(
+                    "Cannot read the {} token file {}: {}",
+                    self.name,
+                    path.display(),
+                    e.kind()
+                )
+                .into());
+            }
+        };
+        #[cfg(unix)]
+        warn_if_loose_token_file_permissions(path);
+        let key = raw.trim();
+        Ok((!key.is_empty()).then(|| key.to_string()))
+    }
+
+    /// Whether a token file is configured: the file at the token-file path
+    /// (including the override variable) exists, is readable, and holds a
+    /// non-empty key after trimming. The content is never logged or
+    /// returned. The API key variable alone does NOT count here: other tools
+    /// set it too, and `--engine auto` must not upload audio because of it.
+    pub fn token_file_configured(&self) -> bool {
+        match self.token_file_path() {
+            Some(path) => matches!(self.read_token_file(&path), Ok(Some(_))),
+            None => false,
+        }
+    }
+
+    /// One-line notice for `--engine auto` when it resolved to the cloud: the
+    /// token file was found and audio will be uploaded; `--engine whisper`
+    /// stays local. Suppressed by the same consent as the upload warning
+    /// (`--yes` or `POLYSCRIBE_CLOUD_OK=1`), shown at most once per run.
+    pub fn warn_auto_cloud_once(&self) {
+        if cloud_consent_given() {
+            return;
+        }
+        if AUTO_CLOUD_WARNED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        crate::ui::warn(format!(
+            "--engine auto: found the {name} token file {shown}; audio will be uploaded to the \
+             {name} cloud API ({host}). Use --engine whisper to transcribe locally. \
+             Suppress this warning with --yes or {ENV_CLOUD_OK}=1.",
+            name = self.name,
+            shown = self.shown_token_file_path(),
+            host = self.host(),
+        ));
+    }
+}
+
+static AUTO_CLOUD_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Warn once per process when the token file is readable by group/others.
+/// Shared by every token-file read, so the warning is never printed twice
+/// (for example when `token_file_configured` and `api_key` both look).
+#[cfg(unix)]
+fn warn_if_loose_token_file_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.permissions().mode() & 0o077 != 0
+        && !LOOSE_TOKEN_FILE_WARNED.swap(true, Ordering::SeqCst)
+    {
+        eprintln!(
+            "warning: {} is readable by other users; restrict it with `chmod 600`.",
+            path.display()
+        );
+    }
+}
+
+#[cfg(unix)]
+static LOOSE_TOKEN_FILE_WARNED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::ENV_LOCK;
+    use std::sync::Mutex;
+
+    #[test]
+    fn test_missing_api_key_is_a_clear_error() {
+        let _guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let old = env::var(MISTRAL.env_api_key).ok();
+        let old_file = env::var_os(MISTRAL.env_token_file);
+        let dir = tempfile::tempdir().unwrap();
+        unsafe { env::remove_var(MISTRAL.env_api_key) };
+        unsafe { env::set_var(MISTRAL.env_token_file, dir.path().join("absent")) };
+        let err = MISTRAL.api_key().unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("MISTRAL_API_KEY"), "{msg}");
+        assert!(msg.contains("absent"), "{msg}");
+        match old {
+            Some(v) => unsafe { env::set_var(MISTRAL.env_api_key, v) },
+            None => unsafe { env::remove_var(MISTRAL.env_api_key) },
+        }
+        match old_file {
+            Some(v) => unsafe { env::set_var(MISTRAL.env_token_file, v) },
+            None => unsafe { env::remove_var(MISTRAL.env_token_file) },
+        }
+    }
+
+    #[test]
+    fn test_key_comes_from_the_token_file_and_env_wins() {
+        let _guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let old = env::var(MISTRAL.env_api_key).ok();
+        let old_file = env::var_os(MISTRAL.env_token_file);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mistral_token");
+        std::fs::write(&file, "  file-secret-key \n").unwrap();
+        unsafe { env::set_var(MISTRAL.env_token_file, &file) };
+        unsafe { env::remove_var(MISTRAL.env_api_key) };
+        assert_eq!(MISTRAL.api_key().unwrap(), "file-secret-key");
+        unsafe { env::set_var(MISTRAL.env_api_key, "env-secret-key") };
+        assert_eq!(MISTRAL.api_key().unwrap(), "env-secret-key");
+        // An empty file counts as no key, and the error does not leak content.
+        unsafe { env::remove_var(MISTRAL.env_api_key) };
+        std::fs::write(&file, "\n").unwrap();
+        let msg = format!("{:#}", MISTRAL.api_key().unwrap_err());
+        assert!(msg.contains("No Mistral API key"), "{msg}");
+        match old {
+            Some(v) => unsafe { env::set_var(MISTRAL.env_api_key, v) },
+            None => unsafe { env::remove_var(MISTRAL.env_api_key) },
+        }
+        match old_file {
+            Some(v) => unsafe { env::set_var(MISTRAL.env_token_file, v) },
+            None => unsafe { env::remove_var(MISTRAL.env_token_file) },
+        }
+    }
+
+    #[test]
+    fn test_token_file_configured() {
+        let _guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let old_key = env::var(MISTRAL.env_api_key).ok();
+        let old_file = env::var_os(MISTRAL.env_token_file);
+        // Always point the override at the temp dir, so the real token file
+        // of this machine is never read.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mistral_token");
+
+        // No file at all -> false.
+        unsafe { env::set_var(MISTRAL.env_token_file, dir.path().join("absent")) };
+        assert!(!MISTRAL.token_file_configured());
+
+        // MISTRAL_API_KEY set but no token file -> still false: the env var
+        // alone must not activate the cloud in `auto`.
+        unsafe { env::set_var(MISTRAL.env_api_key, "env-only-key") };
+        assert!(!MISTRAL.token_file_configured());
+
+        // Empty / whitespace-only file -> false.
+        std::fs::write(&file, "  \n\t ").unwrap();
+        unsafe { env::set_var(MISTRAL.env_token_file, &file) };
+        assert!(!MISTRAL.token_file_configured());
+
+        // Unreadable file -> false (skipped as root, where mode bits are not
+        // enforced).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if unsafe { libc::geteuid() } != 0 {
+                std::fs::write(&file, "some-key").unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+                assert!(!MISTRAL.token_file_configured());
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+
+        // A non-empty key -> true.
+        std::fs::write(&file, "  file-key \n").unwrap();
+        assert!(MISTRAL.token_file_configured());
+
+        match old_key {
+            Some(v) => unsafe { env::set_var(MISTRAL.env_api_key, v) },
+            None => unsafe { env::remove_var(MISTRAL.env_api_key) },
+        }
+        match old_file {
+            Some(v) => unsafe { env::set_var(MISTRAL.env_token_file, v) },
+            None => unsafe { env::remove_var(MISTRAL.env_token_file) },
+        }
+    }
+}

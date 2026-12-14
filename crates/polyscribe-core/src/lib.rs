@@ -87,6 +87,7 @@ macro_rules! dlog {
 pub mod backend;
 pub mod capture;
 pub mod chunked;
+pub mod cloud;
 pub mod config;
 pub mod error;
 pub mod fallback;
@@ -95,7 +96,6 @@ pub mod models;
 pub mod output;
 pub mod stream;
 pub mod ui;
-pub mod voxtral_cloud;
 pub mod youtube;
 pub use error::Error;
 pub mod prelude;

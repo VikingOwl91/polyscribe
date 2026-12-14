@@ -12,12 +12,12 @@ use anyhow::{Context, Result, anyhow};
 use polyscribe_core::backend::{
     BackendKind, TranscribeBackend, collect_entries_for_input, select_backend,
 };
+use polyscribe_core::cloud::{CloudBackend, MISTRAL};
 use polyscribe_core::fallback::FallbackBackend;
 use polyscribe_core::output::{
     OutputRoot, is_audio_file, sort_and_reindex, write_json_stdout, write_output_files,
 };
 use polyscribe_core::ui::progress::{ProgressReporter, TranscriptProgress};
-use polyscribe_core::voxtral_cloud::{CloudVoxtralBackend, DEFAULT_VOXTRAL_CLOUD_MODEL};
 use polyscribe_core::{date_prefix, normalize_lang_code};
 
 use crate::cli::{Engine, GpuBackend};
@@ -51,7 +51,7 @@ pub enum ResolvedEngine {
 }
 
 /// Resolve the requested engine. `auto` selects the Mistral cloud only when
-/// the token FILE is configured (`voxtral_cloud::token_file_configured`);
+/// the token FILE is configured (`CloudProvider::token_file_configured`);
 /// the `MISTRAL_API_KEY` env var alone does not activate it, because other
 /// tools set it too. Without the token file, `auto` is the local whisper
 /// engine.
@@ -60,7 +60,7 @@ pub fn resolve_engine(engine: Engine) -> ResolvedEngine {
         Engine::Whisper => ResolvedEngine::Whisper,
         Engine::VoxtralCloud => ResolvedEngine::VoxtralCloud,
         Engine::Auto => {
-            if polyscribe_core::voxtral_cloud::token_file_configured() {
+            if MISTRAL.token_file_configured() {
                 ResolvedEngine::AutoCloud
             } else {
                 ResolvedEngine::Whisper
@@ -105,7 +105,7 @@ pub fn run(args: TranscribeArgs) -> Result<()> {
     }
 
     if args.yes {
-        polyscribe_core::voxtral_cloud::set_cloud_consent(true);
+        polyscribe_core::cloud::set_cloud_consent(true);
     }
 
     progress.step("Selecting engine");
@@ -136,24 +136,24 @@ pub fn run(args: TranscribeArgs) -> Result<()> {
             let model = args
                 .voxtral_model
                 .clone()
-                .unwrap_or_else(|| DEFAULT_VOXTRAL_CLOUD_MODEL.to_string());
+                .unwrap_or_else(|| MISTRAL.default_model.to_string());
             polyscribe_core::dlog!(1, "Using engine voxtral-cloud with model {model}");
-            Box::new(CloudVoxtralBackend::new(model)?)
+            Box::new(CloudBackend::new(&MISTRAL, model)?)
         }
         ResolvedEngine::AutoCloud => {
             if any_audio {
-                polyscribe_core::voxtral_cloud::warn_auto_cloud_once();
+                MISTRAL.warn_auto_cloud_once();
             }
             let model = args
                 .voxtral_model
                 .clone()
-                .unwrap_or_else(|| DEFAULT_VOXTRAL_CLOUD_MODEL.to_string());
+                .unwrap_or_else(|| MISTRAL.default_model.to_string());
             polyscribe_core::dlog!(
                 1,
                 "Engine auto: token file configured, using voxtral-cloud (model {model}) with a local whisper fallback"
             );
             Box::new(FallbackBackend::with_local_whisper_fallback(
-                Box::new(CloudVoxtralBackend::new(model)?),
+                Box::new(CloudBackend::new(&MISTRAL, model)?),
                 requested,
                 verbose,
             ))
@@ -459,29 +459,29 @@ mod tests {
 
     #[test]
     fn test_resolve_engine_auto() {
-        use polyscribe_core::voxtral_cloud::{ENV_API_KEY, ENV_TOKEN_FILE};
+        use polyscribe_core::cloud::MISTRAL;
         let _guard = ENV_LOCK
             .get_or_init(|| std::sync::Mutex::new(()))
             .lock()
             .unwrap();
-        let old_key = std::env::var(ENV_API_KEY).ok();
-        let old_file = std::env::var_os(ENV_TOKEN_FILE);
+        let old_key = std::env::var(MISTRAL.env_api_key).ok();
+        let old_file = std::env::var_os(MISTRAL.env_token_file);
         // Always point the override into the temp dir, so the real token
         // file of this machine is never read.
         let dir = tempfile::tempdir().unwrap();
         let token = dir.path().join("mistral_token");
 
         // No token file -> local whisper.
-        unsafe { std::env::set_var(ENV_TOKEN_FILE, dir.path().join("absent")) };
+        unsafe { std::env::set_var(MISTRAL.env_token_file, dir.path().join("absent")) };
         assert_eq!(resolve_engine(Engine::Auto), ResolvedEngine::Whisper);
 
         // MISTRAL_API_KEY set but no token file -> still local whisper.
-        unsafe { std::env::set_var(ENV_API_KEY, "env-only-key") };
+        unsafe { std::env::set_var(MISTRAL.env_api_key, "env-only-key") };
         assert_eq!(resolve_engine(Engine::Auto), ResolvedEngine::Whisper);
 
         // Empty token file -> local whisper.
         std::fs::write(&token, "  \n").unwrap();
-        unsafe { std::env::set_var(ENV_TOKEN_FILE, &token) };
+        unsafe { std::env::set_var(MISTRAL.env_token_file, &token) };
         assert_eq!(resolve_engine(Engine::Auto), ResolvedEngine::Whisper);
 
         // Token file with a key -> cloud, with the local fallback.
@@ -489,12 +489,12 @@ mod tests {
         assert_eq!(resolve_engine(Engine::Auto), ResolvedEngine::AutoCloud);
 
         match old_key {
-            Some(v) => unsafe { std::env::set_var(ENV_API_KEY, v) },
-            None => unsafe { std::env::remove_var(ENV_API_KEY) },
+            Some(v) => unsafe { std::env::set_var(MISTRAL.env_api_key, v) },
+            None => unsafe { std::env::remove_var(MISTRAL.env_api_key) },
         }
         match old_file {
-            Some(v) => unsafe { std::env::set_var(ENV_TOKEN_FILE, v) },
-            None => unsafe { std::env::remove_var(ENV_TOKEN_FILE) },
+            Some(v) => unsafe { std::env::set_var(MISTRAL.env_token_file, v) },
+            None => unsafe { std::env::remove_var(MISTRAL.env_token_file) },
         }
     }
 }

@@ -14,9 +14,9 @@ use anyhow::{Context, Result, anyhow};
 use polyscribe_core::backend::{
     BackendKind, ModelSession, TranscribeBackend, select_backend, transcribe_with_decoder_timeout,
 };
+use polyscribe_core::cloud::{CloudBackend, MISTRAL};
 use polyscribe_core::find_model_file;
 use polyscribe_core::ui::progress::TranscriptProgress;
-use polyscribe_core::voxtral_cloud::{CloudVoxtralBackend, DEFAULT_VOXTRAL_CLOUD_MODEL};
 use polyscribe_core::youtube::{
     CaptionCue, NormalizationStats, TranscriptFrontmatter, VideoMetadata,
     YOUTUBE_NORMALIZATION_VERSION, build_frontmatter, canonical_file_name, iso_upload_date,
@@ -234,11 +234,11 @@ pub fn run(
         ));
     }
     if yes {
-        polyscribe_core::voxtral_cloud::set_cloud_consent(true);
+        polyscribe_core::cloud::set_cloud_consent(true);
     }
     let resolved_engine = resolve_engine(engine);
     if matches!(resolved_engine, ResolvedEngine::AutoCloud) {
-        polyscribe_core::voxtral_cloud::warn_auto_cloud_once();
+        MISTRAL.warn_auto_cloud_once();
     }
     polyscribe_core::dlog!(1, "Resolved engine: {resolved_engine:?}");
     let cookies = select_cookies(cookies.as_deref(), no_cookies)?
@@ -876,17 +876,18 @@ fn transcribe_with_selected_engine(
 }
 
 /// Transcribe the downloaded audio file with the Mistral cloud engine
-/// (`CloudVoxtralBackend`). Only the audio file is uploaded; no cookies, URL,
-/// or video metadata are sent. The API key never appears in any error
-/// message (the backend scrubs it). The cloud path attaches no speaker label.
+/// (`CloudBackend` with the `MISTRAL` preset). Only the audio file is
+/// uploaded; no cookies, URL, or video metadata are sent. The API key never
+/// appears in any error message (the backend scrubs it). The cloud path
+/// attaches no speaker label.
 fn transcribe_cloud(
     audio_path: &Path,
     language: Option<&str>,
     voxtral_model: Option<String>,
 ) -> Result<(SourceIdentity, Vec<CaptionCue>)> {
-    let model = voxtral_model.unwrap_or_else(|| DEFAULT_VOXTRAL_CLOUD_MODEL.to_string());
+    let model = voxtral_model.unwrap_or_else(|| MISTRAL.default_model.to_string());
     polyscribe_core::ilog!("Transcribing with the Mistral cloud engine (model {model})...");
-    let mut backend = CloudVoxtralBackend::new(model.clone()).map_err(|error| {
+    let mut backend = CloudBackend::new(&MISTRAL, model.clone()).map_err(|error| {
         youtube_error(
             YouTubeErrorKind::Cloud,
             format!("could not set up the Mistral cloud engine: {error:#}"),
@@ -1901,26 +1902,26 @@ mod tests {
 
     #[test]
     fn resolve_engine_auto_follows_only_the_token_file_and_selects_cloud_first() {
-        use polyscribe_core::voxtral_cloud::{ENV_API_KEY, ENV_TOKEN_FILE};
+        use polyscribe_core::cloud::MISTRAL;
         let _guard = ENV_LOCK
             .get_or_init(|| std::sync::Mutex::new(()))
             .lock()
             .unwrap();
-        let old_key = std::env::var(ENV_API_KEY).ok();
-        let old_file = std::env::var_os(ENV_TOKEN_FILE);
+        let old_key = std::env::var(MISTRAL.env_api_key).ok();
+        let old_file = std::env::var_os(MISTRAL.env_token_file);
         // Always point the override into the temp dir, so the real token
         // file of this machine is never read.
         let dir = tempfile::tempdir().unwrap();
-        unsafe { std::env::set_var(ENV_TOKEN_FILE, dir.path().join("absent")) };
-        unsafe { std::env::remove_var(ENV_API_KEY) };
+        unsafe { std::env::set_var(MISTRAL.env_token_file, dir.path().join("absent")) };
+        unsafe { std::env::remove_var(MISTRAL.env_api_key) };
         // No token file: auto is local, even with MISTRAL_API_KEY set.
         assert_eq!(resolve_engine(Engine::Auto), ResolvedEngine::Whisper);
-        unsafe { std::env::set_var(ENV_API_KEY, "env-only-key") };
+        unsafe { std::env::set_var(MISTRAL.env_api_key, "env-only-key") };
         assert_eq!(resolve_engine(Engine::Auto), ResolvedEngine::Whisper);
 
         let token = dir.path().join("mistral_token");
         std::fs::write(&token, "file-key\n").unwrap();
-        unsafe { std::env::set_var(ENV_TOKEN_FILE, &token) };
+        unsafe { std::env::set_var(MISTRAL.env_token_file, &token) };
         assert_eq!(resolve_engine(Engine::Auto), ResolvedEngine::AutoCloud);
         // With the token file configured, auto tries the cloud first and
         // falls back to the local path on a cloud error.
@@ -1938,12 +1939,12 @@ mod tests {
         assert!(matches!(source, SourceIdentity::LocalWhisper { .. }));
 
         match old_key {
-            Some(v) => unsafe { std::env::set_var(ENV_API_KEY, v) },
-            None => unsafe { std::env::remove_var(ENV_API_KEY) },
+            Some(v) => unsafe { std::env::set_var(MISTRAL.env_api_key, v) },
+            None => unsafe { std::env::remove_var(MISTRAL.env_api_key) },
         }
         match old_file {
-            Some(v) => unsafe { std::env::set_var(ENV_TOKEN_FILE, v) },
-            None => unsafe { std::env::remove_var(ENV_TOKEN_FILE) },
+            Some(v) => unsafe { std::env::set_var(MISTRAL.env_token_file, v) },
+            None => unsafe { std::env::remove_var(MISTRAL.env_token_file) },
         }
     }
 

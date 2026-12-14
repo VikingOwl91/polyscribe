@@ -5,7 +5,7 @@ This repository is the single source of truth (SSOT) for PolyScribe code, docume
 ## Repository map
 
 - **Crates:**
-  - `crates/polyscribe-core/`: transcription pipeline, chunked/streaming audio, Whisper and `voxtral-cloud` backends, `ConfigService`, and model manager.
+  - `crates/polyscribe-core/`: transcription pipeline, chunked/streaming audio, Whisper backend, cloud backend (`cloud/`, one `CloudProvider` preset per service; engine `voxtral-cloud`), `ConfigService`, and model manager.
   - `crates/polyscribe-cli/`: CLI parsing and subcommands (`transcribe`, `record`, `youtube`, `models`, `plugins`, `completions`, `man`).
   - `crates/polyscribe-host/`, `crates/polyscribe-protocol/`, `plugins/`: plugin protocol, host runner, and example plugin.
 - **Top-level docs:**
