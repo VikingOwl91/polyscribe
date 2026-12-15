@@ -33,10 +33,11 @@ pub use provider::{CloudProvider, KeySource, MISTRAL, OPENROUTER, PROVIDERS, pro
 use std::env;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow};
 use reqwest::blocking::{Client, multipart};
+use reqwest::header::HeaderMap;
 use serde::Deserialize;
 
 use crate::OutputEntry;
@@ -54,6 +55,27 @@ const MAX_RETRIES: u32 = 3;
 /// Backoff base for retries; the wait doubles per attempt up to `RETRY_CAP`.
 const RETRY_BASE: Duration = Duration::from_secs(2);
 const RETRY_CAP: Duration = Duration::from_secs(30);
+/// Longest rate-limit reset a 429 is waited out for: a little over one
+/// minute covers a per-minute window (OpenRouter's free models allow 20
+/// requests per minute). A later reset, such as a daily limit, fails at once.
+const RATE_LIMIT_WAIT_CAP: Duration = Duration::from_secs(65);
+/// Added to a rate-limit hint so the retry lands after the reset, not on it.
+const RATE_LIMIT_MARGIN: Duration = Duration::from_millis(500);
+
+/// How long a 429 asks the client to wait: `Retry-After` as integer seconds
+/// (the HTTP-date form is ignored), else `X-RateLimit-Reset` (Unix epoch in
+/// milliseconds, as OpenRouter sends it) minus `now`, never negative.
+/// Unparseable headers count as absent.
+fn rate_limit_wait(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    let text = |name: &str| headers.get(name)?.to_str().ok().map(str::trim);
+    if let Some(secs) = text("retry-after").and_then(|v| v.parse::<u64>().ok()) {
+        return Some(Duration::from_secs(secs));
+    }
+    let reset_ms = text("x-ratelimit-reset").and_then(|v| v.parse::<u64>().ok())?;
+    let now_ms = now.duration_since(UNIX_EPOCH).ok()?.as_millis();
+    let wait_ms = u128::from(reset_ms).saturating_sub(now_ms);
+    Some(Duration::from_millis(u64::try_from(wait_ms).ok()?))
+}
 
 /// Serializes tests that mutate process environment variables (the
 /// provider tests share it).
@@ -111,8 +133,11 @@ impl CloudBackend {
 
     /// Upload one audio chunk and return the parsed response.
     ///
-    /// Retries with exponential backoff only on HTTP 429 and 5xx, at most
-    /// `MAX_RETRIES` times; any other 4xx fails immediately. The API key is
+    /// Retries only on HTTP 429 and 5xx, at most `MAX_RETRIES` times, with
+    /// exponential backoff. A 429 that names its reset (see
+    /// `rate_limit_wait`) is waited out when that is within
+    /// `RATE_LIMIT_WAIT_CAP` and fails at once otherwise. Any other 4xx
+    /// fails immediately. The API key is
     /// only ever sent as the `Authorization: Bearer` header and is scrubbed
     /// from every response body that reaches an error message.
     fn upload_chunk(
@@ -154,6 +179,9 @@ impl CloudBackend {
                     )
                 })?;
             let status = resp.status();
+            let rate_limit = (status.as_u16() == 429)
+                .then(|| rate_limit_wait(resp.headers(), SystemTime::now()))
+                .flatten();
             let body = resp.text().unwrap_or_default();
 
             if status.is_success() {
@@ -192,9 +220,22 @@ impl CloudBackend {
                 attempt = 0;
                 continue;
             }
+            if let Some(wait) = rate_limit
+                && wait > RATE_LIMIT_WAIT_CAP
+            {
+                let minutes = wait.as_secs().div_ceil(60);
+                return Err(anyhow!(
+                    "{message}; the rate limit resets in about {minutes} minutes; \
+                     not waiting that long"
+                )
+                .into());
+            }
             let retryable = status.as_u16() == 429 || status.is_server_error();
             if retryable && attempt <= MAX_RETRIES {
-                let backoff = (self.retry_base * 2u32.pow(attempt - 1)).min(RETRY_CAP);
+                let backoff = match rate_limit {
+                    Some(wait) => wait + RATE_LIMIT_MARGIN,
+                    None => (self.retry_base * 2u32.pow(attempt - 1)).min(RETRY_CAP),
+                };
                 crate::dlog!(
                     1,
                     "{}; retrying in {:?} (attempt {}/{})",
@@ -556,6 +597,8 @@ mod tests {
     /// What the mock answers with.
     enum Reply {
         Static(u16, String),
+        /// Like `Static`, with extra response header lines ("Name: value").
+        WithHeaders(u16, String, Vec<String>),
         /// Answer with the given status and echo the request's Authorization
         /// header in the body (to prove that errors never leak the key).
         EchoAuthHeader(u16),
@@ -577,8 +620,9 @@ mod tests {
                     .set_read_timeout(Some(Duration::from_secs(10)))
                     .unwrap();
                 let request = read_request(&mut stream);
-                let (status, body) = match reply {
-                    Reply::Static(status, body) => (status, body),
+                let (status, body, extra_headers) = match reply {
+                    Reply::Static(status, body) => (status, body, Vec::new()),
+                    Reply::WithHeaders(status, body, headers) => (status, body, headers),
                     Reply::EchoAuthHeader(status) => {
                         let auth = request
                             .head
@@ -586,7 +630,7 @@ mod tests {
                             .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
                             .unwrap_or("")
                             .to_string();
-                        (status, auth)
+                        (status, auth, Vec::new())
                     }
                 };
                 recorded.lock().unwrap().push(request);
@@ -597,8 +641,9 @@ mod tests {
                     429 => "Too Many Requests",
                     _ => "Internal Server Error",
                 };
+                let extra: String = extra_headers.iter().map(|h| format!("{h}\r\n")).collect();
                 let response = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 stream.write_all(response.as_bytes()).unwrap();
@@ -928,6 +973,113 @@ mod tests {
             .unwrap();
         assert_eq!(response.segments.len(), 2);
         assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        map
+    }
+
+    fn epoch_ms(t: SystemTime) -> u64 {
+        t.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+    }
+
+    #[test]
+    fn test_rate_limit_wait_reads_retry_after_seconds() {
+        let map = headers(&[("Retry-After", " 7 ")]);
+        assert_eq!(
+            rate_limit_wait(&map, SystemTime::now()),
+            Some(Duration::from_secs(7))
+        );
+    }
+
+    #[test]
+    fn test_rate_limit_wait_reads_a_future_reset_in_milliseconds() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let reset = epoch_ms(now) + 12_345;
+        let map = headers(&[("X-RateLimit-Reset", &reset.to_string())]);
+        assert_eq!(
+            rate_limit_wait(&map, now),
+            Some(Duration::from_millis(12_345))
+        );
+    }
+
+    #[test]
+    fn test_rate_limit_wait_clamps_a_past_reset_to_zero() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let reset = epoch_ms(now) - 5_000;
+        let map = headers(&[("X-RateLimit-Reset", &reset.to_string())]);
+        assert_eq!(rate_limit_wait(&map, now), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn test_rate_limit_wait_ignores_garbage_and_http_dates() {
+        let now = SystemTime::now();
+        assert_eq!(rate_limit_wait(&HeaderMap::new(), now), None);
+        let map = headers(&[
+            ("Retry-After", "Wed, 21 Oct 2026 07:28:00 GMT"),
+            ("X-RateLimit-Reset", "soon"),
+        ]);
+        assert_eq!(rate_limit_wait(&map, now), None);
+    }
+
+    #[test]
+    fn test_rate_limit_wait_prefers_retry_after_over_the_reset() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let reset = (epoch_ms(now) + 60_000).to_string();
+        let map = headers(&[("Retry-After", "3"), ("X-RateLimit-Reset", &reset)]);
+        assert_eq!(rate_limit_wait(&map, now), Some(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn test_429_with_a_near_reset_waits_for_it_and_succeeds() {
+        let reset = epoch_ms(SystemTime::now()) + 200;
+        let (endpoint, requests) = spawn_mock(vec![
+            Reply::WithHeaders(
+                429,
+                r#"{"message":"rate limited"}"#.to_string(),
+                vec![format!("X-RateLimit-Reset: {reset}")],
+            ),
+            Reply::Static(200, ok_body()),
+        ]);
+        let backend = test_backend(&endpoint);
+        let started = std::time::Instant::now();
+        let response = backend
+            .upload_chunk(TEST_KEY, b"x", "chunk_0001.wav", None)
+            .unwrap();
+        assert_eq!(response.segments.len(), 2);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_429_with_a_distant_reset_fails_at_once() {
+        let reset = epoch_ms(SystemTime::now()) + 2 * 3600 * 1000;
+        let (endpoint, requests) = spawn_mock(vec![
+            Reply::WithHeaders(
+                429,
+                r#"{"message":"daily limit"}"#.to_string(),
+                vec![format!("X-RateLimit-Reset: {reset}")],
+            ),
+            Reply::Static(200, ok_body()),
+        ]);
+        let backend = test_backend(&endpoint);
+        let started = std::time::Instant::now();
+        let err = backend
+            .upload_chunk(TEST_KEY, b"x", "chunk_0001.wav", None)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 429"), "{msg}");
+        assert!(msg.contains("resets in about"), "{msg}");
+        assert!(!msg.contains(TEST_KEY), "{msg}");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
