@@ -4,6 +4,7 @@
 
 - Gitea (`somegit.dev/Owlibou/polyscribe`) is the canonical repository for Git branches, pull requests, releases, and CI.
 - Gitea Actions (`.gitea/workflows/ci.yml`, running on `ubuntu-26.04`) is authoritative for merge decisions. All required checks must pass on the exact commit at the PR head before merging into `main`.
+- Triggers: CI runs on pull requests, on pushes to `main`, and by hand (`workflow_dispatch`). Pushes to other branches start no run of their own; open a pull request to test a branch. Changes that only touch Markdown files, `docs/`, `LICENSE*` or `.gitignore` start no run. A newer push to the same pull request or branch cancels the run for the previous commit.
 - Changes to CI authority or required checks need review and must be reflected in this document and [the CI workflow](../.gitea/workflows/ci.yml).
 
 ## Local checklist
