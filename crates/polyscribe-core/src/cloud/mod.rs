@@ -398,34 +398,62 @@ struct TranscriptionSegment {
 /// Remove model control tokens such as `<|speaker:0|>` or `<|endoftext|>`.
 ///
 /// A token is `<|`, then text without whitespace and without another `<|`,
-/// then `|>`. Anything else (bracketed annotations like `[music]`, an
-/// unterminated `<|`) stays. The whitespace left behind is collapsed only
+/// then `|>`; the text may be empty. Anything else (bracketed annotations
+/// like `[music]`, an unterminated `<|`) stays. Each token is replaced by one
+/// space, so it never joins its neighbours. The whitespace is collapsed only
 /// when a token was removed, so text without tokens is only trimmed.
+///
+/// The text is scanned once: after an opener without a closer, the search
+/// goes on where its scan stopped.
 fn strip_control_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut removed = false;
-    let mut rest = text;
-    while let Some(pos) = rest.find("<|") {
-        let (head, tail) = rest.split_at(pos);
-        out.push_str(head);
-        let body = &tail[2..];
-        if let Some(end) = body.find("|>")
-            && !body[..end].contains(char::is_whitespace)
-            && !body[..end].contains("<|")
-        {
-            removed = true;
-            rest = &body[end + 2..];
-        } else {
-            out.push('<');
-            rest = &tail[1..];
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(found) = text[from..].find("<|") {
+        let open = from + found;
+        let inner = open + 2;
+        match scan_token_inner(&text[inner..]) {
+            TokenScan::Closed(len) => {
+                out.push_str(&text[copied..open]);
+                out.push(' ');
+                removed = true;
+                copied = inner + len + 2;
+                from = copied;
+            }
+            TokenScan::Broken(len) => from = inner + len,
         }
     }
-    out.push_str(rest);
+    out.push_str(&text[copied..]);
     if removed {
         out.split_whitespace().collect::<Vec<_>>().join(" ")
     } else {
         out.trim().to_string()
     }
+}
+
+/// How the text after a `<|` ended, as a byte length into that text.
+enum TokenScan {
+    /// A `|>` follows after this many bytes: the opener starts a token.
+    Closed(usize),
+    /// Whitespace, a new opener or the end of the text comes first.
+    Broken(usize),
+}
+
+/// Scan the text after a `<|` up to its `|>`, the first whitespace or the
+/// next `<|`. A `<|` whose `|` also starts the closer (`<|>`) is part of
+/// the token text.
+fn scan_token_inner(inner: &str) -> TokenScan {
+    for (i, c) in inner.char_indices() {
+        let tail = &inner[i..];
+        if tail.starts_with("|>") {
+            return TokenScan::Closed(i);
+        }
+        if c.is_whitespace() || (tail.starts_with("<|") && !tail.starts_with("<|>")) {
+            return TokenScan::Broken(i);
+        }
+    }
+    TokenScan::Broken(inner.len())
 }
 
 /// Map a chunk response to output entries.
@@ -1213,6 +1241,50 @@ mod tests {
     }
 
     #[test]
+    fn test_strip_control_tokens_does_not_join_neighbouring_words() {
+        assert_eq!(
+            strip_control_tokens("<|speaker:0|>Hello<|speaker:1|>World"),
+            "Hello World"
+        );
+        assert_eq!(strip_control_tokens("ä<|x|>ö"), "ä ö");
+        assert_eq!(strip_control_tokens("a<|x|>b"), "a b");
+        assert_eq!(strip_control_tokens("Hello<|endoftext|>"), "Hello");
+        assert_eq!(strip_control_tokens("<|x|>"), "");
+    }
+
+    #[test]
+    fn test_strip_control_tokens_edge_cases() {
+        assert_eq!(strip_control_tokens("<||>x"), "x");
+        assert_eq!(strip_control_tokens("<|a|>b<|c|>"), "b");
+        assert_eq!(strip_control_tokens("a |> b"), "a |> b");
+        assert_eq!(strip_control_tokens("a |> <|x|> b"), "a |> b");
+        assert_eq!(strip_control_tokens("<|<|x|>"), "<|");
+        assert_eq!(strip_control_tokens("<|a|<|b|>"), "<|a|");
+        // The `|` of an opener may also be the start of the closer.
+        assert_eq!(strip_control_tokens("<|a<|>b"), "b");
+    }
+
+    #[test]
+    fn test_strip_control_tokens_handles_multibyte_text() {
+        assert_eq!(strip_control_tokens("日本<|x|>語"), "日本 語");
+        assert_eq!(strip_control_tokens("<|spëaker:0|>ü"), "ü");
+        assert_eq!(strip_control_tokens("é<|日本|>é"), "é é");
+        assert_eq!(strip_control_tokens("<|\u{a0}x|> ö"), "<|\u{a0}x|> ö");
+        assert_eq!(strip_control_tokens("ä <|ö ä"), "ä <|ö ä");
+    }
+
+    #[test]
+    fn test_strip_control_tokens_runs_in_linear_time() {
+        // Each of these was quadratic: every opener without a closer
+        // searched the rest of the text again.
+        let openers = "<|".repeat(200_000);
+        assert_eq!(strip_control_tokens(&openers), openers);
+
+        let spaced = format!("{}|>", "<|a ".repeat(100_000));
+        assert_eq!(strip_control_tokens(&spaced), spaced.trim());
+    }
+
+    #[test]
     fn test_map_response_strips_control_tokens() {
         let response: TranscriptionResponse = serde_json::from_str(
             r#"{"text":"<|speaker:0|> full","segments":[{"text":"<|speaker:0|> [voice from the audio] Hello","start":0.0,"end":1.0},{"text":" <|endoftext|> ","start":1.0,"end":2.0},{"text":"world","start":2.0,"end":3.0}]}"#,
@@ -1228,6 +1300,19 @@ mod tests {
         let entries = map_response(&fallback, &window(0, 16_000), "bob");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].text, "full text");
+    }
+
+    #[test]
+    fn test_map_response_uses_the_stripped_text_when_every_segment_is_a_token() {
+        let response: TranscriptionResponse = serde_json::from_str(
+            r#"{"text":"<|speaker:0|>Hello<|endoftext|>","segments":[{"text":"<|speaker:0|>","start":0.0,"end":1.0},{"text":" <|endoftext|> ","start":1.0,"end":2.0}]}"#,
+        )
+        .unwrap();
+        let entries = map_response(&response, &window(0, 32_000), "bob");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "Hello");
+        assert_eq!(entries[0].start, 0.0);
+        assert_eq!(entries[0].end, 2.0);
     }
 
     #[test]
