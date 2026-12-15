@@ -5,22 +5,26 @@
 PolyScribe is a Cargo workspace CLI that orchestrates:
 
 - `polyscribe-cli` (`crates/polyscribe-cli`): the `polyscribe` binary. `cli.rs` defines the Clap interface and `main.rs` dispatches commands. `transcribe.rs` handles local file transcription and JSON transcript merging; `record.rs` handles live capture; `cleanup.rs` builds the run's text cleanup and applies it to each engine's output; `key.rs` manages cloud API keys in the system keyring; `youtube.rs`, `youtube_voxtral.rs`, `youtube_transcript.rs`, `youtube_process.rs`, and `youtube_cache.rs` implement audio-only YouTube acquisition, validation, process supervision, and caching. `output.rs` handles CLI output modes.
-- `polyscribe-core` (`crates/polyscribe-core`): the engine —
+- `polyscribe-core` (`crates/polyscribe-core`): the engine:
   - `backend.rs`: backend selection, the `TranscribeBackend` implementations (CPU/CUDA/HIP via whisper-rs) and the reconciliation of the windows,
   - `capture.rs`: the live capture from PipeWire (`PipeWireCapture`),
   - `cleanup.rs`: opt-in text cleanup rules (regex, scoped to models by a glob on the model id),
   - `chunked.rs`: the incremental decoding of a media file into windows of audio,
+  - `cloud/`: the cloud transcription engine (`mod.rs`: windowed uploads, retries, response mapping and the splitting of long segments), one preset per service (`provider.rs`: Mistral and OpenRouter), and API keys in the system keyring (`keyring.rs`),
+  - `fallback.rs`: `FallbackBackend`, the sticky cloud-to-local fallback of `--engine auto`,
+  - `gpu.rs`: GPU device detection through ggml's backend registry,
   - `models.rs`: model discovery, manifest caching, downloads, and the interactive downloader,
   - `model_manager.rs`: `ModelManager` (manifest, cache, ranged concurrent downloads, SHA-256 verification, gc/rm/verify),
   - `output.rs`: transcript types helpers, sorting/id reassignment, and JSON/TOML/SRT serialization,
   - `stream.rs`: the `AudioSource` contract, the cancellation token, and the assembly of the windows of a stream,
-  - `lib.rs`: runtime flags, logging macros, stderr silencing, model discovery, and ffmpeg audio decoding,
+  - `youtube.rs`: YouTube URL validation, video metadata, transcript cues, and their rendering,
+  - `lib.rs`: runtime flags, logging macros, the whisper.cpp logging hooks, model discovery, SRT rendering, and ffmpeg audio decoding,
   - `ui.rs` / `ui/progress.rs`: cliclack-based interactive UI (prompts, spinners, progress bars),
-  - `config.rs` / `error.rs`: env-var configuration and the core error type.
+  - `config.rs` / `error.rs`: `ConfigService` (environment overrides and loading `config.toml`) and the core error type.
 - `polyscribe-host` / `polyscribe-protocol` (`crates/`): plugin discovery/process management and the PSP/1 protocol types.
 - `plugins/polyscribe-plugin-example`: reference plugin.
 
-The executable entry point is `crates/polyscribe-cli/src/main.rs`; the command and option definitions are in `cli.rs`. Network orchestration for YouTube and model management lives at the CLI boundary. Core owns transcription, model discovery, stream handling, and serialization helpers.
+The executable entry point is `crates/polyscribe-cli/src/main.rs`; the command and option definitions are in `cli.rs`. YouTube network access and its subprocesses live at the CLI boundary. Core owns transcription (local and cloud), model discovery and downloads, stream handling, text cleanup, and serialization helpers.
 
 ## Data flow (transcribe)
 
@@ -58,7 +62,7 @@ The YouTube command does not install `SIGINT` or `SIGTERM` handlers. Default sig
 ## Trust boundaries
 
 - The YouTube URL is treated as untrusted input. PolyScribe validates the host and identifier before passing a canonical HTTPS URL as a single `yt-dlp` argument; it does not interpolate it into a shell command.
-- Video metadata and downloaded audio come from remote services. Metadata output is size-bounded, parsed as JSON, and checked against the requested video ID. Audio is passed to ffmpeg and whichever local transcription engine is selected.
+- Video metadata and downloaded audio come from remote services. Metadata output is size-bounded, parsed as JSON, and checked against the requested video ID. Audio is passed to ffmpeg and the selected transcription engine; the cloud engines upload it (see the API key entry below).
 - `yt-dlp` and the Voxtral wrapper are local executables selected through `PATH` or configuration. They run with the caller's privileges and are not sandboxed. `yt-dlp` receives a restricted environment with private temporary/cache/config paths; Voxtral receives an allowlisted environment and the local audio path. Arbitrary Voxtral stderr is not forwarded to the user.
 - The transcript cache is local state with an explicit owner/permission and symlink policy. Records are size-limited, validated, and atomically replaced. The cache is not a trust boundary for transcript correctness; loaded cue data is validated again.
 - Cloud API keys come from the provider's environment variable, the system keyring (Secret Service, Keychain, or Credential Manager through `keyring-core`), or the provider's token file, in that order. They are never logged, written to files, or part of cache keys; API error bodies are scrubbed of them, and keyring errors are mapped to PolyScribe's own messages because some variants carry the raw secret bytes. `polyscribe key` reads a key from a hidden prompt or stdin, never from argv. Audio leaves the machine only with `--engine voxtral-cloud`, `--engine cloud`, or an `auto` run that found the Mistral token file. With `--provider openrouter` the audio goes to OpenRouter and from there to the provider of the chosen model; the upload warning names both.

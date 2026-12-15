@@ -75,7 +75,7 @@ polyscribe record
 
 ## Configuration
 
-Optional defaults (such as `engine = "auto"`, `gpu_backend`, `language`, `voxtral_model`, `models_dir`, or `plugins_dir`) can be set in `~/.config/polyscribe/config.toml` (override via `POLYSCRIBE_CONFIG`). CLI flags override `config.toml`. See [Configuration and environment](docs/usage.md#configuration-and-environment).
+Optional defaults (such as `engine = "auto"`, `gpu_backend`, `language`, `voxtral_model`, `provider`, `model`, `models_dir`, `plugins_dir`, or the `[cleanup]` rules) can be set in `~/.config/polyscribe/config.toml` (override via `POLYSCRIBE_CONFIG`). CLI flags override `config.toml`. See [Configuration and environment](docs/usage.md#configuration-and-environment).
 
 ## YouTube audio transcription
 
