@@ -325,7 +325,7 @@ exec {base} "$@"
     }
     let calls = downloader_calls(&downloader_log);
     assert_eq!(calls.len(), 4);
-    for pair in calls[2..].chunks_exact(2) {
+    for pair in calls[2..].as_chunks::<2>().0 {
         let metadata_snapshot = argument_after(&pair[0], "--cookies");
         assert_eq!(metadata_snapshot, argument_after(&pair[1], "--cookies"));
         assert!(!Path::new(metadata_snapshot).exists());
@@ -400,7 +400,7 @@ fn default_cookies_are_discovered_before_cache_lookup_and_can_be_disabled() {
         6,
         "unchanged default cookies must reuse the authenticated cache"
     );
-    for pair in calls[2..].chunks_exact(2) {
+    for pair in calls[2..].as_chunks::<2>().0 {
         let snapshot = argument_after(&pair[0], "--cookies");
         assert_eq!(snapshot, argument_after(&pair[1], "--cookies"));
         assert_ne!(Path::new(snapshot), original);

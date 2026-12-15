@@ -169,13 +169,13 @@ impl RawPcmDecoder {
         samples.reserve(complete / width);
         match self.format {
             PcmFormat::S16Le => {
-                for chunk in rest[..complete].chunks_exact(2) {
-                    samples.push(i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0);
+                for &chunk in rest[..complete].as_chunks::<2>().0 {
+                    samples.push(i16::from_le_bytes(chunk) as f32 / 32768.0);
                 }
             }
             PcmFormat::F32Le => {
-                for chunk in rest[..complete].chunks_exact(4) {
-                    samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                for &chunk in rest[..complete].as_chunks::<4>().0 {
+                    samples.push(f32::from_le_bytes(chunk));
                 }
             }
         }

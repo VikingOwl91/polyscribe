@@ -236,8 +236,11 @@ fn install_signal_handlers() {
     // SAFETY: the handler sets an atomic flag and nothing else, which is
     // safe to do in a signal handler.
     unsafe {
-        libc::signal(libc::SIGINT, handle_stop as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, handle_stop as libc::sighandler_t);
+        libc::signal(libc::SIGINT, handle_stop as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGTERM,
+            handle_stop as *const () as libc::sighandler_t,
+        );
     }
 }
 

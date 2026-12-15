@@ -900,10 +900,7 @@ fn transcribe_windows(
         // first segment was not transcribed, and the window has to be
         // decoded again from a different position. The attempts are
         // bounded, and the region that could not be recovered is reported.
-        loop {
-            let Some(hole) = detect_hole(&current, &segments, frontier) else {
-                break;
-            };
+        while let Some(hole) = detect_hole(&current, &segments, frontier) {
             if !recovery_enabled() {
                 // The recovery is switched off, so the region stays
                 // untranscribed and the user has to know.

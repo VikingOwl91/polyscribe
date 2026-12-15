@@ -122,8 +122,10 @@ fn wav_samples(path: &Path) -> Vec<i16> {
     };
     assert_eq!(len % 2, 0, "fixture must contain 16-bit PCM samples");
     bytes[start..start + len]
-        .chunks_exact(2)
-        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&chunk| i16::from_le_bytes(chunk))
         .collect()
 }
 
