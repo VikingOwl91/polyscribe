@@ -8,6 +8,7 @@
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_polyscribe")
@@ -102,12 +103,59 @@ fn set_reads_stdin_and_fails_cleanly_when_the_keyring_is_off() {
 }
 
 #[test]
-fn set_refuses_an_empty_key() {
+fn set_checks_the_keyring_before_it_reads_the_key() {
     let dir = tempfile::tempdir().unwrap();
-    let output = run_with_stdin(key_command(dir.path(), &["set", "mistral"]), "  \n");
+    let mut child = key_command(dir.path(), &["set", "openrouter"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("launch polyscribe");
+    // Keep stdin open and silent: a command that reads the key first blocks
+    // here, a command that checks the keyring first exits with the error.
+    let stdin = child.stdin.take().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let exited = loop {
+        if child.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if !exited {
+        child.kill().unwrap();
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        exited,
+        "key set waited for the key before checking the keyring"
+    );
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("No Mistral API key given"), "{stderr}");
+    assert!(stderr.contains("POLYSCRIBE_NO_KEYRING"), "{stderr}");
+}
+
+#[test]
+fn set_names_the_alternatives_when_the_keyring_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    for (provider, env_var, token_file) in [
+        ("mistral", "MISTRAL_API_KEY", "mistral_token"),
+        ("openrouter", "OPENROUTER_API_KEY", "openrouter_token"),
+    ] {
+        let output = run_with_stdin(
+            key_command(dir.path(), &["set", provider]),
+            "the-secret-key\n",
+        );
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(env_var), "{stderr}");
+        assert!(stderr.contains(token_file), "{stderr}");
+        assert!(stderr.contains("chmod 600"), "{stderr}");
+        assert!(!stderr.contains("the-secret-key"), "{stderr}");
+    }
 }
 
 #[test]

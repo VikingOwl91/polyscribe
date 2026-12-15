@@ -24,10 +24,10 @@ pub fn run(cmd: KeyCmd) -> Result<()> {
 }
 
 fn set(provider: &CloudProvider, verify: bool) -> Result<()> {
-    let key = read_key(provider)?;
-    // A keyring that cannot take the key fails here, before the key goes
-    // over the network.
+    // A keyring that cannot take the key fails here, before the key is asked
+    // for and long before it goes over the network.
     provider.check_keyring_usable()?;
+    let key = read_key(provider)?;
     if verify && let Some(note) = verify_key(provider, &key)? {
         ui::info(note);
     }
@@ -98,6 +98,10 @@ fn read_key(provider: &CloudProvider) -> Result<String> {
         io::stdin().read_to_string(&mut input)?;
         input.lines().next().unwrap_or_default().to_string()
     };
+    non_empty_key(provider, &raw)
+}
+
+fn non_empty_key(provider: &CloudProvider, raw: &str) -> Result<String> {
     let key = raw.trim();
     if key.is_empty() {
         return Err(anyhow!(
@@ -138,4 +142,17 @@ fn status() -> Result<()> {
         println!("{}: {source}", preset.id);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_key_is_refused_and_a_key_is_trimmed() {
+        let provider = Provider::Mistral.preset();
+        let error = non_empty_key(provider, "  \n").unwrap_err();
+        assert!(error.to_string().contains("No Mistral API key given"));
+        assert_eq!(non_empty_key(provider, " abc \n").unwrap(), "abc");
+    }
 }

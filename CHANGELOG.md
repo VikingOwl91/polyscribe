@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## Unreleased
+
+### Fixed
+- Key: `polyscribe key set` checks the keyring before it asks for the key, so on a machine without a usable keyring (no Secret Service over SSH, `POLYSCRIBE_NO_KEYRING=1`) it fails at once instead of after the key was typed. The error now names the provider's environment variable and token file as the way to provide the key without a keyring.
+
 ## v0.2.0-alpha.3 - 2026-12-15
 
 ### Added

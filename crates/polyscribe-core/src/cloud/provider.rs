@@ -204,25 +204,26 @@ impl CloudProvider {
         if key.is_empty() {
             return Err(anyhow!("The {} API key is empty; nothing was stored.", self.name).into());
         }
-        keyring::store(self.id, key).map_err(|e| {
-            anyhow!(
-                "Cannot store the {} API key in the system keyring: {e}",
-                self.name
-            )
-            .into()
-        })
+        keyring::store(self.id, key).map_err(|e| self.keyring_store_error(&e))
     }
 
     /// Fails when `store_key_in_keyring` could not work (keyring turned off
     /// or not available), without reading or writing a key.
     pub fn check_keyring_usable(&self) -> Result<()> {
-        keyring::usable().map_err(|e| {
-            anyhow!(
-                "Cannot store the {} API key in the system keyring: {e}",
-                self.name
-            )
-            .into()
-        })
+        keyring::usable().map_err(|e| self.keyring_store_error(&e))
+    }
+
+    /// The error for a keyring that cannot take the key, with the ways to
+    /// provide the key without it. Never contains the key.
+    fn keyring_store_error(&self, reason: &keyring::KeyringError) -> crate::Error {
+        anyhow!(
+            "Cannot store the {} API key in the system keyring: {reason}. Without a keyring, \
+             set {} or put the key in {} (chmod 600).",
+            self.name,
+            self.env_api_key,
+            self.shown_token_file_path()
+        )
+        .into()
     }
 
     /// Remove the API key from the system keyring. Returns whether one was
@@ -251,7 +252,7 @@ impl CloudProvider {
     /// config directory.
     fn shown_token_file_path(&self) -> String {
         self.token_file_path()
-            .map(|p| p.display().to_string())
+            .map(|p| crate::ui::terminal_safe_path(&p))
             .unwrap_or_else(|| format!("<config dir>/{}", self.token_file_name))
     }
 
@@ -499,6 +500,11 @@ mod tests {
         let msg = format!("{:#}", MISTRAL.store_key_in_keyring("other").unwrap_err());
         assert!(msg.contains("POLYSCRIBE_NO_KEYRING"), "{msg}");
         assert!(!msg.contains("other"), "{msg}");
+        assert!(msg.contains("MISTRAL_API_KEY"), "{msg}");
+        assert!(msg.contains("mistral_token"), "{msg}");
+        assert!(msg.contains("chmod 600"), "{msg}");
+        let check = format!("{:#}", MISTRAL.check_keyring_usable().unwrap_err());
+        assert!(check.contains("MISTRAL_API_KEY"), "{check}");
         unsafe { env::remove_var(keyring::ENV_NO_KEYRING) };
 
         assert!(MISTRAL.remove_key_from_keyring().unwrap());
