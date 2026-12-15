@@ -142,7 +142,10 @@ fn an_invalid_rule_fails_record_before_the_capture_starts() {
 fn an_invalid_rule_fails_youtube_before_the_download() {
     let dir = tempfile::tempdir().unwrap();
     let config = write_config(dir.path(), INVALID_RULE_CONFIG);
+    // A downloader that cannot start: the test must never reach the
+    // network, even when the cleanup check does not stop the run.
     let output = polyscribe_cmd(&config)
+        .env("POLYSCRIBE_YTDLP", "/nonexistent/yt-dlp")
         .args(["youtube", "https://youtu.be/dQw4w9WgXcQ"])
         .output()
         .unwrap();
