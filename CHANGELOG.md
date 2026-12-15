@@ -11,6 +11,9 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - Key check: `polyscribe key set` asks the provider whether it accepts the key before storing it (no audio, no billable request) and refuses a rejected key; OpenRouter also reports the free-model requests left today. `--no-verify` skips the check.
 - Cloud API keys in the system keyring: `polyscribe key set|rm|status` stores, removes, and locates the key of a cloud provider (`mistral`, `openrouter`) in the Secret Service on Linux and the BSDs, the Keychain on macOS, or the Credential Manager on Windows (macOS and Windows untested). The key comes from a hidden prompt or stdin, never from an argument, and `status` never prints it. Lookup order is `MISTRAL_API_KEY`, then the keyring, then the `mistral_token` file; an unusable keyring (no session bus, locked) is skipped. `POLYSCRIBE_NO_KEYRING=1` turns the keyring off. `--engine auto` still only looks for the token file. The missing-key error now names `polyscribe key set mistral`.
 
+### Changed
+- Cloud: `--provider openrouter` uploads 300 s windows instead of 30 s, so one hour of audio takes 12 requests instead of 120 against OpenRouter's request limits. Mistral keeps 30 s windows.
+
 ### Fixed
 - Cloud: error bodies of the transcription API are cut at 500 characters without a spurious `...` on shorter non-ASCII bodies.
 - Cloud: model control tokens such as `<|speaker:0|>` are removed from the transcript text of every cloud provider; bracketed annotations like `[music]` are kept.

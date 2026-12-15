@@ -51,6 +51,11 @@ pub struct CloudProvider {
     /// Turns the JSON answer of `key_check_path` into a short note on the
     /// key's limits, for providers that report them.
     pub key_check_note: Option<fn(&serde_json::Value) -> Option<String>>,
+    /// Length of one upload window in seconds. A longer window needs fewer
+    /// requests (OpenRouter's free models are limited per request), a
+    /// shorter one keeps each upload small. A 16 kHz mono PCM16 WAV is
+    /// 32 000 bytes per second, so this also sets the request size.
+    pub window_secs: u32,
 }
 
 /// Mistral's Audio Transcriptions API (Voxtral). The default model is a
@@ -77,6 +82,7 @@ pub static MISTRAL: CloudProvider = CloudProvider {
     routes_to_model_providers: false,
     key_check_path: "/v1/models",
     key_check_note: None,
+    window_secs: 30,
 };
 
 /// OpenRouter's OpenAI-compatible transcription endpoint, which routes to
@@ -106,6 +112,8 @@ pub static OPENROUTER: CloudProvider = CloudProvider {
     routes_to_model_providers: true,
     key_check_path: "/api/v1/key",
     key_check_note: Some(openrouter_key_note),
+    // 9.6 MB of WAV per request, below OpenRouter's 25 MB upload limit.
+    window_secs: 300,
 };
 
 /// The free-model allowance of an OpenRouter key, from `GET /api/v1/key`
@@ -342,6 +350,15 @@ mod tests {
     use super::*;
     use crate::cloud::ENV_LOCK;
     use std::sync::Mutex;
+
+    #[test]
+    fn test_window_lengths_per_provider() {
+        assert_eq!(MISTRAL.window_secs, 30);
+        assert_eq!(OPENROUTER.window_secs, 300);
+        // 44-byte WAV header plus 16 kHz mono PCM16 (32 000 bytes per second).
+        let wav_bytes = 44 + OPENROUTER.window_secs as usize * 32_000;
+        assert!(wav_bytes < 25 * 1024 * 1024, "{wav_bytes}");
+    }
 
     #[test]
     fn test_missing_api_key_is_a_clear_error() {

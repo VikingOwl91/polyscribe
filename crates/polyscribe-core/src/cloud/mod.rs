@@ -10,8 +10,9 @@
 //! whisper pipeline uses), every window is encoded as a small WAV file and
 //! uploaded as one multipart request, and the segment timestamps of the
 //! response are shifted by the window's position in the recording. Chunking
-//! keeps long recordings below the per-request limits of the APIs; a 30 s
-//! window is about 1 MB of WAV.
+//! keeps long recordings below the per-request limits of the APIs. The
+//! window length is a property of the provider preset: 30 s (about 1 MB of
+//! WAV) for Mistral, 300 s for OpenRouter.
 //!
 //! Privacy: this engine is pure opt-in and there is no automatic fallback
 //! from a local engine to this one. The API key is read from the provider's
@@ -46,7 +47,7 @@ use crate::prelude::*;
 /// Environment variable that suppresses the one-time cloud warning.
 pub const ENV_CLOUD_OK: &str = "POLYSCRIBE_CLOUD_OK";
 
-/// Per-request timeout: a 30 s chunk can take a while under server load.
+/// Per-request timeout: a chunk can take a while under server load.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 /// How often a failed request is retried (in addition to the first attempt).
 const MAX_RETRIES: u32 = 3;
@@ -242,8 +243,12 @@ impl TranscribeBackend for CloudBackend {
         report(0);
 
         // The same windowed decoder the whisper pipeline uses: bounded memory,
-        // and one upload per 30 s window.
-        let mut windows = ChunkedAudio::new(audio_path, ChunkConfig::default())?;
+        // and one upload per window, as long as the provider preset says.
+        let config = ChunkConfig {
+            window_samples: self.provider.window_secs as usize * WHISPER_SAMPLE_RATE as usize,
+            ..ChunkConfig::default()
+        };
+        let mut windows = ChunkedAudio::new(audio_path, config)?;
         let mut entries: Vec<OutputEntry> = Vec::new();
         let mut done = 0u64;
         loop {
@@ -1118,6 +1123,83 @@ mod tests {
         assert_eq!(s(2), -16384);
         assert_eq!(s(3), 32767);
         assert_eq!(s(4), -32767); // clamped
+    }
+
+    /// A 40 s sine wave as a WAV file: longer than Mistral's 30 s window,
+    /// shorter than OpenRouter's 300 s window.
+    fn write_40s_wav(dir: &Path) -> std::path::PathBuf {
+        let path = dir.join("long.wav");
+        let samples: Vec<f32> = (0..40 * WHISPER_SAMPLE_RATE as usize)
+            .map(|i| {
+                (i as f32 * 440.0 * 2.0 * std::f32::consts::PI / WHISPER_SAMPLE_RATE as f32).sin()
+                    * 0.2
+            })
+            .collect();
+        std::fs::write(&path, encode_wav_pcm16(&samples, WHISPER_SAMPLE_RATE)).unwrap();
+        path
+    }
+
+    fn ffmpeg_available() -> bool {
+        let found = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok();
+        if !found {
+            eprintln!("SKIPPED: ffmpeg not available");
+        }
+        found
+    }
+
+    #[test]
+    fn test_openrouter_sends_a_40_s_recording_as_one_request() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let _guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let old_key = env::var(OPENROUTER.env_api_key).ok();
+        unsafe { env::set_var(OPENROUTER.env_api_key, TEST_KEY) };
+        let tmp = tempfile::tempdir().unwrap();
+        let path = write_40s_wav(tmp.path());
+
+        let (endpoint, requests) = spawn_mock(vec![Reply::Static(200, ok_body())]);
+        let mut backend = test_backend_for(&OPENROUTER, OPENROUTER.default_model, &endpoint);
+        let entries = backend
+            .transcribe(&path, "carol", Some("en"), None, None)
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        match old_key {
+            Some(v) => unsafe { env::set_var(OPENROUTER.env_api_key, v) },
+            None => unsafe { env::remove_var(OPENROUTER.env_api_key) },
+        }
+    }
+
+    #[test]
+    fn test_mistral_still_splits_a_40_s_recording_at_30_s() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let _guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let old_key = env::var(MISTRAL.env_api_key).ok();
+        unsafe { env::set_var(MISTRAL.env_api_key, TEST_KEY) };
+        let tmp = tempfile::tempdir().unwrap();
+        let path = write_40s_wav(tmp.path());
+
+        let (endpoint, requests) = spawn_mock(vec![
+            Reply::Static(200, ok_body()),
+            Reply::Static(200, ok_body()),
+        ]);
+        let mut backend = test_backend(&endpoint);
+        backend
+            .transcribe(&path, "carol", Some("en"), None, None)
+            .unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 2);
+
+        match old_key {
+            Some(v) => unsafe { env::set_var(MISTRAL.env_api_key, v) },
+            None => unsafe { env::remove_var(MISTRAL.env_api_key) },
+        }
     }
 
     #[test]
