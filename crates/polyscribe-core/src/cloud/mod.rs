@@ -595,7 +595,9 @@ fn split_long_segment(text: &str, words: &[TimedWord], offset: f64) -> Option<Ve
 /// Segment timestamps of the response are relative to the chunk, so they are
 /// shifted by the window's start. When the API delivers no usable segments,
 /// the full text becomes one entry with the honest chunk bounds; no times are
-/// invented.
+/// invented. A segment that holds nothing but control tokens and whitespace
+/// is not usable, because the speech may exist only in the full text. The
+/// text stays raw either way.
 fn map_response(
     response: &TranscriptionResponse,
     window: &AudioWindow,
@@ -603,6 +605,7 @@ fn map_response(
 ) -> Vec<OutputEntry> {
     let offset = window.start_seconds();
     let mut entries = Vec::new();
+    let mut any_usable = false;
     for segment in &response.segments {
         let (Some(start), Some(end), Some(text)) = (&segment.start, &segment.end, &segment.text)
         else {
@@ -612,6 +615,7 @@ fn map_response(
         if text.is_empty() || !start.is_finite() || !end.is_finite() || end <= start {
             continue;
         }
+        any_usable |= !CONTROL_TOKEN.replace_all(text, "").trim().is_empty();
         if end - start > SPLIT_SEGMENT_MIN_SECS {
             let words = timed_words_within(&response.words, *start, *end);
             if let Some(cues) = split_long_segment(text, &words, offset) {
@@ -633,11 +637,10 @@ fn map_response(
             text: text.to_string(),
         });
     }
-    if entries.is_empty()
-        && let Some(text) = &response.text
-    {
+    if !any_usable && let Some(text) = &response.text {
         let text = text.trim();
         if !text.is_empty() {
+            entries.clear();
             entries.push(OutputEntry {
                 id: 0,
                 speaker: speaker.to_string(),
@@ -1369,6 +1372,31 @@ mod tests {
         let entries = map_response(&fallback, &window(0, 16_000), "bob");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].text, "<|speaker:0|> full text");
+    }
+
+    #[test]
+    fn test_map_response_falls_back_to_the_raw_text_when_every_segment_is_a_token() {
+        let response: TranscriptionResponse = serde_json::from_str(
+            r#"{"text":"<|speaker:0|>Hello<|endoftext|>","segments":[{"text":"<|speaker:0|>","start":0.0,"end":1.0},{"text":" <|endoftext|> ","start":1.0,"end":2.0}]}"#,
+        )
+        .unwrap();
+        let entries = map_response(&response, &window(60 * 16_000, 32_000), "bob");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "<|speaker:0|>Hello<|endoftext|>");
+        assert_eq!(entries[0].start, 60.0);
+        assert_eq!(entries[0].end, 62.0);
+
+        let cleanup = crate::cleanup::Cleanup::compile(
+            &crate::cleanup::CleanupConfig {
+                presets: vec!["control-tokens".to_string()],
+                rule: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
+        let cleaned = cleanup.apply_entries("voxtral-mini-transcribe-3", entries);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].text, "Hello");
     }
 
     #[test]
