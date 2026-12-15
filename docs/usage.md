@@ -382,7 +382,7 @@ pattern = 'um,? '
 ```
 
 - `pattern` uses the syntax of the Rust [`regex`](https://docs.rs/regex/latest/regex/#syntax) crate (no look-around or backreferences; matching runs in linear time). Use a TOML literal string (single quotes) to avoid doubling backslashes.
-- `replace` may refer to capture groups with `$1` or `${name}`. Write `$$` for a literal dollar sign.
+- `replace` may refer to capture groups with `$1` or `${name}`. Write `$$` for a literal dollar sign. A group reference takes every letter, digit and underscore that follows it, so `$1a` is the group named `1a` (empty); write `${1}a`.
 - `models` is a list of globs on the model id (see [the model id per engine](#the-model-id-per-engine)). `*` matches any run of characters, including `/`; `?` matches exactly one character; every other character is literal. A glob must match the whole id and is case-sensitive. A rule without `models`, or with an empty list, applies to every model. An empty glob string is an error.
 - Unknown keys in the `[cleanup]` table or a rule are errors.
 
@@ -406,10 +406,10 @@ A rule with `models` applies when one of its globs matches the id of the model t
 
 | Engine | Model id |
 |---|---|
-| `voxtral-cloud` | The model id sent to the API: `--voxtral-model`, else `voxtral-mini-transcribe-3`. |
+| `voxtral-cloud` | The model id sent to the API: `--voxtral-model`, else `voxtral_model` in `config.toml`, else `voxtral-mini-transcribe-3`. |
 | `cloud` | The model id sent to the API: `--model`, else the `model` of `config.toml` for the same provider, else the provider default, for example `fish-audio/transcribe-2-pro:free` or `openai/whisper-large-v3-turbo`. |
 | `whisper` (`transcribe`, `record`, `youtube`) | The file name of the Whisper model file, for example `ggml-base.bin`, without the directory. `youtube` shows the same name as `model` in its JSON and frontmatter. |
-| `auto` | The cloud model id while the cloud works; after the fallback the file name of the Whisper model. |
+| `auto` | The Voxtral model id (`--voxtral-model`, else `voxtral_model` in `config.toml`, else `voxtral-mini-transcribe-3`) while the cloud works; after the fallback the file name of the Whisper model. |
 | Local Voxtral wrapper (`youtube`) | The model string of the wrapper's source, shown as `model` in the JSON and frontmatter. |
 
 JSON transcripts passed to `transcribe` are merged as they are: nothing is transcribed, so no cleanup runs and `--cleanup` has no effect on them.
