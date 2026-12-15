@@ -11,6 +11,7 @@
 
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::Result;
 
@@ -74,6 +75,8 @@ struct CleaningBackend {
     inner: Box<dyn TranscribeBackend + Send + Sync>,
     cleanup: Cleanup,
     model: ModelId,
+    /// The id of `model`, resolved on the first transcription.
+    model_id: OnceLock<String>,
 }
 
 impl TranscribeBackend for CleaningBackend {
@@ -92,7 +95,8 @@ impl TranscribeBackend for CleaningBackend {
         let entries = self
             .inner
             .transcribe(audio_path, speaker, language, gpu_layers, progress)?;
-        Ok(self.cleanup.apply_entries(&self.model.resolve(), entries))
+        let model_id = self.model_id.get_or_init(|| self.model.resolve());
+        Ok(self.cleanup.apply_entries(model_id, entries))
     }
 }
 
@@ -110,6 +114,7 @@ pub fn clean_backend(
         inner: backend,
         cleanup: cleanup.clone(),
         model,
+        model_id: OnceLock::new(),
     })
 }
 
