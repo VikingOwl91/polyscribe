@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::cleanup::CleanupConfig;
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -185,6 +186,9 @@ pub struct Config {
     /// Model id of `engine = "cloud"`. It belongs to `provider`: a run
     /// with another provider on the command line does not use it.
     pub model: Option<String>,
+    /// Opt-in text cleanup rules (`[cleanup]` table). Absent: transcripts
+    /// stay raw.
+    pub cleanup: Option<CleanupConfig>,
 }
 
 #[cfg(test)]
@@ -263,6 +267,17 @@ language = "de"
 voxtral_model = "voxtral-mini-latest"
 provider = "openrouter"
 model = "openai/whisper-large-v3-turbo"
+
+[cleanup]
+presets = ["control-tokens", "audio-events"]
+
+[[cleanup.rule]]
+models = ["fish-audio/*", "openai/whisper-?"]
+pattern = "(\\w+)-(\\w+)"
+replace = "$2 $1"
+
+[[cleanup.rule]]
+pattern = "um,? "
 "#,
         )
         .unwrap();
@@ -276,6 +291,32 @@ model = "openai/whisper-large-v3-turbo"
         assert_eq!(cfg.voxtral_model.as_deref(), Some("voxtral-mini-latest"));
         assert_eq!(cfg.provider, Some(ConfigCloudProvider::Openrouter));
         assert_eq!(cfg.model.as_deref(), Some("openai/whisper-large-v3-turbo"));
+        let cleanup = cfg.cleanup.expect("cleanup table");
+        assert_eq!(cleanup.presets, ["control-tokens", "audio-events"]);
+        assert_eq!(cleanup.rule.len(), 2);
+        assert_eq!(cleanup.rule[0].models, ["fish-audio/*", "openai/whisper-?"]);
+        assert_eq!(cleanup.rule[0].pattern, r"(\w+)-(\w+)");
+        assert_eq!(cleanup.rule[0].replace, "$2 $1");
+        assert!(cleanup.rule[1].models.is_empty());
+        assert_eq!(cleanup.rule[1].pattern, "um,? ");
+        assert_eq!(cleanup.rule[1].replace, "");
+    }
+
+    #[test]
+    fn test_load_from_rejects_unknown_keys_in_the_cleanup_table() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in [
+            ("table.toml", "[cleanup]\npreset = [\"control-tokens\"]\n"),
+            (
+                "rule.toml",
+                "[[cleanup.rule]]\npattern = \"x\"\nmodel = \"a\"\n",
+            ),
+            ("no_pattern.toml", "[[cleanup.rule]]\nreplace = \"x\"\n"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            assert!(ConfigService::load_from(&path).is_err(), "{name}");
+        }
     }
 
     #[test]

@@ -87,6 +87,7 @@ macro_rules! dlog {
 pub mod backend;
 pub mod capture;
 pub mod chunked;
+pub mod cleanup;
 pub mod cloud;
 pub mod config;
 pub mod error;

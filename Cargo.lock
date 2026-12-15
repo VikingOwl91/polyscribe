@@ -1824,6 +1824,7 @@ dependencies = [
  "hex",
  "keyring-core",
  "libc",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

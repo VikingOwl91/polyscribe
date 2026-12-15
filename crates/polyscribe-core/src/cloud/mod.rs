@@ -32,10 +32,12 @@ pub use provider::{CloudProvider, KeySource, MISTRAL, OPENROUTER, PROVIDERS, pro
 
 use std::env;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow};
+use regex::Regex;
 use reqwest::blocking::{Client, multipart};
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
@@ -411,67 +413,6 @@ struct TranscriptionSegment {
     speaker_id: Option<String>,
 }
 
-/// Remove model control tokens such as `<|speaker:0|>` or `<|endoftext|>`.
-///
-/// A token is `<|`, then text without whitespace and without another `<|`,
-/// then `|>`; the text may be empty. Anything else (bracketed annotations
-/// like `[music]`, an unterminated `<|`) stays. Each token is replaced by one
-/// space, so it never joins its neighbours. The whitespace is collapsed only
-/// when a token was removed, so text without tokens is only trimmed.
-///
-/// The text is scanned once: after an opener without a closer, the search
-/// goes on where its scan stopped.
-fn strip_control_tokens(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut removed = false;
-    let mut copied = 0;
-    let mut from = 0;
-    while let Some(found) = text[from..].find("<|") {
-        let open = from + found;
-        let inner = open + 2;
-        match scan_token_inner(&text[inner..]) {
-            TokenScan::Closed(len) => {
-                out.push_str(&text[copied..open]);
-                out.push(' ');
-                removed = true;
-                copied = inner + len + 2;
-                from = copied;
-            }
-            TokenScan::Broken(len) => from = inner + len,
-        }
-    }
-    out.push_str(&text[copied..]);
-    if removed {
-        out.split_whitespace().collect::<Vec<_>>().join(" ")
-    } else {
-        out.trim().to_string()
-    }
-}
-
-/// How the text after a `<|` ended, as a byte length into that text.
-enum TokenScan {
-    /// A `|>` follows after this many bytes: the opener starts a token.
-    Closed(usize),
-    /// Whitespace, a new opener or the end of the text comes first.
-    Broken(usize),
-}
-
-/// Scan the text after a `<|` up to its `|>`, the first whitespace or the
-/// next `<|`. A `<|` whose `|` also starts the closer (`<|>`) is part of
-/// the token text.
-fn scan_token_inner(inner: &str) -> TokenScan {
-    for (i, c) in inner.char_indices() {
-        let tail = &inner[i..];
-        if tail.starts_with("|>") {
-            return TokenScan::Closed(i);
-        }
-        if c.is_whitespace() || (tail.starts_with("<|") && !tail.starts_with("<|>")) {
-            return TokenScan::Broken(i);
-        }
-    }
-    TokenScan::Broken(inner.len())
-}
-
 /// Segments longer than this many seconds are split into cues when the
 /// response has word times for them.
 const SPLIT_SEGMENT_MIN_SECS: f64 = 15.0;
@@ -483,6 +424,14 @@ const CUE_MIN_SECS: f64 = 3.0;
 /// A cue is cut at a word boundary before it would exceed this many seconds,
 /// even inside a sentence. A single word longer than this stays whole.
 const CUE_MAX_SECS: f64 = 10.0;
+
+/// Model control tokens such as `<|speaker:0|>`, the rule of the
+/// `control-tokens` cleanup preset. The cloud text itself stays raw; the
+/// splitter only needs to know that they carry no time.
+static CONTROL_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(crate::cleanup::CONTROL_TOKEN_PATTERN)
+        .expect("CONTROL_TOKEN_PATTERN is a constant, valid pattern")
+});
 
 /// A word of the response with its text reduced to what is compared when
 /// aligning it with the segment text.
@@ -572,8 +521,11 @@ fn push_token(text: &mut String, token: &str) {
 ///
 /// The whitespace tokens of `text` are aligned with `words` in order by
 /// their normalized forms. A token without letters or digits (lone
-/// punctuation) and a bracketed annotation such as `[emphasis]`, which may
-/// span several tokens, have no time and join the following cue. A cue ends after a sentence end once it is
+/// punctuation), a control token such as `<|speaker:0|>` and a bracketed
+/// annotation such as `[emphasis]`, which may span several tokens, have no
+/// time and join the following cue. A control token glued to a word
+/// (`<|speaker:1|>Bye.`) does not count for the alignment, but stays in the
+/// text. A cue ends after a sentence end once it is
 /// [`CUE_MIN_SECS`] long, and before the word that would make it longer than
 /// [`CUE_MAX_SECS`]. Times are shifted by `offset`.
 ///
@@ -586,15 +538,16 @@ fn split_long_segment(text: &str, words: &[TimedWord], offset: f64) -> Option<Ve
     let mut pending: Vec<&str> = Vec::new();
     let mut in_annotation = false;
     for token in text.split_whitespace() {
-        in_annotation |= token.starts_with('[');
+        let bare = CONTROL_TOKEN.replace_all(token, "");
+        in_annotation |= bare.starts_with('[');
         if in_annotation {
-            in_annotation = !token
+            in_annotation = !bare
                 .trim_end_matches(['.', ',', ';', ':', '!', '?'])
                 .ends_with(']');
             pending.push(token);
             continue;
         }
-        let norm = normalize(token);
+        let norm = normalize(&bare);
         if norm.is_empty() {
             pending.push(token);
             continue;
@@ -613,7 +566,7 @@ fn split_long_segment(text: &str, words: &[TimedWord], offset: f64) -> Option<Ve
         }
         push_token(&mut cue.text, token);
         cue.end = end;
-        if ends_sentence(token) && cue.end - cue.start >= CUE_MIN_SECS {
+        if ends_sentence(&bare) && cue.end - cue.start >= CUE_MIN_SECS {
             cues.extend(open.take());
         }
     }
@@ -655,13 +608,13 @@ fn map_response(
         else {
             continue;
         };
-        let text = strip_control_tokens(text);
+        let text = text.trim();
         if text.is_empty() || !start.is_finite() || !end.is_finite() || end <= start {
             continue;
         }
         if end - start > SPLIT_SEGMENT_MIN_SECS {
             let words = timed_words_within(&response.words, *start, *end);
-            if let Some(cues) = split_long_segment(&text, &words, offset) {
+            if let Some(cues) = split_long_segment(text, &words, offset) {
                 entries.extend(cues.into_iter().map(|cue| OutputEntry {
                     id: 0,
                     speaker: speaker.to_string(),
@@ -677,20 +630,20 @@ fn map_response(
             speaker: speaker.to_string(),
             start: start + offset,
             end: end + offset,
-            text,
+            text: text.to_string(),
         });
     }
     if entries.is_empty()
         && let Some(text) = &response.text
     {
-        let text = strip_control_tokens(text);
+        let text = text.trim();
         if !text.is_empty() {
             entries.push(OutputEntry {
                 id: 0,
                 speaker: speaker.to_string(),
                 start: offset,
                 end: window.end_seconds(),
-                text,
+                text: text.to_string(),
             });
         }
     }
@@ -1395,118 +1348,43 @@ mod tests {
     }
 
     #[test]
-    fn test_strip_control_tokens_removes_the_fish_speaker_token() {
-        assert_eq!(
-            strip_control_tokens(
-                "<|speaker:0|> [voice from the audio] This is a short test recording."
-            ),
-            "[voice from the audio] This is a short test recording."
-        );
-    }
-
-    #[test]
-    fn test_strip_control_tokens_token_only_text_is_empty() {
-        assert_eq!(strip_control_tokens(" <|speaker:0|><|endoftext|> "), "");
-    }
-
-    #[test]
-    fn test_strip_control_tokens_leaves_text_without_tokens_untouched() {
-        assert_eq!(
-            strip_control_tokens("  a  b [music] <b> | > "),
-            "a  b [music] <b> | >"
-        );
-    }
-
-    #[test]
-    fn test_strip_control_tokens_collapses_the_space_left_behind() {
-        assert_eq!(strip_control_tokens("a <|x|>b"), "a b");
-        assert_eq!(strip_control_tokens("a <|x|> b"), "a b");
-        assert_eq!(
-            strip_control_tokens("<|en|>Hello <|x|> world"),
-            "Hello world"
-        );
-    }
-
-    #[test]
-    fn test_strip_control_tokens_keeps_unterminated_and_spaced_markers() {
-        assert_eq!(strip_control_tokens("a <| b"), "a <| b");
-        assert_eq!(strip_control_tokens("<| spaced |> hi"), "<| spaced |> hi");
-        assert_eq!(strip_control_tokens("<|a <|b|> c"), "<|a c");
-    }
-
-    #[test]
-    fn test_strip_control_tokens_does_not_join_neighbouring_words() {
-        assert_eq!(
-            strip_control_tokens("<|speaker:0|>Hello<|speaker:1|>World"),
-            "Hello World"
-        );
-        assert_eq!(strip_control_tokens("ä<|x|>ö"), "ä ö");
-        assert_eq!(strip_control_tokens("a<|x|>b"), "a b");
-        assert_eq!(strip_control_tokens("Hello<|endoftext|>"), "Hello");
-        assert_eq!(strip_control_tokens("<|x|>"), "");
-    }
-
-    #[test]
-    fn test_strip_control_tokens_edge_cases() {
-        assert_eq!(strip_control_tokens("<||>x"), "x");
-        assert_eq!(strip_control_tokens("<|a|>b<|c|>"), "b");
-        assert_eq!(strip_control_tokens("a |> b"), "a |> b");
-        assert_eq!(strip_control_tokens("a |> <|x|> b"), "a |> b");
-        assert_eq!(strip_control_tokens("<|<|x|>"), "<|");
-        assert_eq!(strip_control_tokens("<|a|<|b|>"), "<|a|");
-        // The `|` of an opener may also be the start of the closer.
-        assert_eq!(strip_control_tokens("<|a<|>b"), "b");
-    }
-
-    #[test]
-    fn test_strip_control_tokens_handles_multibyte_text() {
-        assert_eq!(strip_control_tokens("日本<|x|>語"), "日本 語");
-        assert_eq!(strip_control_tokens("<|spëaker:0|>ü"), "ü");
-        assert_eq!(strip_control_tokens("é<|日本|>é"), "é é");
-        assert_eq!(strip_control_tokens("<|\u{a0}x|> ö"), "<|\u{a0}x|> ö");
-        assert_eq!(strip_control_tokens("ä <|ö ä"), "ä <|ö ä");
-    }
-
-    #[test]
-    fn test_strip_control_tokens_runs_in_linear_time() {
-        // Each of these was quadratic: every opener without a closer
-        // searched the rest of the text again.
-        let openers = "<|".repeat(200_000);
-        assert_eq!(strip_control_tokens(&openers), openers);
-
-        let spaced = format!("{}|>", "<|a ".repeat(100_000));
-        assert_eq!(strip_control_tokens(&spaced), spaced.trim());
-    }
-
-    #[test]
-    fn test_map_response_strips_control_tokens() {
+    fn test_map_response_keeps_control_tokens_raw() {
         let response: TranscriptionResponse = serde_json::from_str(
-            r#"{"text":"<|speaker:0|> full","segments":[{"text":"<|speaker:0|> [voice from the audio] Hello","start":0.0,"end":1.0},{"text":" <|endoftext|> ","start":1.0,"end":2.0},{"text":"world","start":2.0,"end":3.0}]}"#,
+            r#"{"text":"<|speaker:0|> full","segments":[{"text":"<|speaker:0|> [voice from the audio] Hello","start":0.0,"end":1.0},{"text":" <|endoftext|> ","start":1.0,"end":2.0},{"text":"world ","start":2.0,"end":3.0}]}"#,
         )
         .unwrap();
         let entries = map_response(&response, &window(0, 48_000), "bob");
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].text, "[voice from the audio] Hello");
-        assert_eq!(entries[1].text, "world");
+        let texts: Vec<_> = entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "<|speaker:0|> [voice from the audio] Hello",
+                "<|endoftext|>",
+                "world"
+            ]
+        );
 
         let fallback: TranscriptionResponse =
-            serde_json::from_str(r#"{"text":"<|speaker:0|> full text","segments":[]}"#).unwrap();
+            serde_json::from_str(r#"{"text":" <|speaker:0|> full text ","segments":[]}"#).unwrap();
         let entries = map_response(&fallback, &window(0, 16_000), "bob");
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].text, "full text");
+        assert_eq!(entries[0].text, "<|speaker:0|> full text");
     }
 
     #[test]
-    fn test_map_response_uses_the_stripped_text_when_every_segment_is_a_token() {
+    fn test_map_response_only_trims_segment_and_fallback_text() {
         let response: TranscriptionResponse = serde_json::from_str(
-            r#"{"text":"<|speaker:0|>Hello<|endoftext|>","segments":[{"text":"<|speaker:0|>","start":0.0,"end":1.0},{"text":" <|endoftext|> ","start":1.0,"end":2.0}]}"#,
+            r#"{"segments":[{"text":"  a  b [music] <b>  ","start":0.0,"end":1.0}]}"#,
         )
         .unwrap();
-        let entries = map_response(&response, &window(0, 32_000), "bob");
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].text, "Hello");
-        assert_eq!(entries[0].start, 0.0);
-        assert_eq!(entries[0].end, 2.0);
+        let entries = map_response(&response, &window(0, 16_000), "bob");
+        assert_eq!(entries[0].text, "a  b [music] <b>");
+
+        let blank: TranscriptionResponse = serde_json::from_str(
+            r#"{"text":"  ","segments":[{"text":" ","start":0.0,"end":1.0}]}"#,
+        )
+        .unwrap();
+        assert!(map_response(&blank, &window(0, 16_000), "bob").is_empty());
     }
 
     fn timed(list: &[(&str, f64, f64)]) -> Vec<TimedWord> {
@@ -1563,7 +1441,7 @@ mod tests {
                 (
                     0.1,
                     6.58,
-                    "The lighthouse on the northern cliff was built in 1892 by a stonemason named Walter Hale."
+                    "<|speaker:0|> The lighthouse on the northern cliff was built in 1892 by a stonemason named Walter Hale."
                 ),
                 (
                     7.06,
@@ -1578,6 +1456,33 @@ mod tests {
             ]
         );
         assert!(entries.iter().all(|e| e.speaker == "bob"));
+    }
+
+    #[test]
+    fn test_split_long_segment_with_a_leading_control_token_keeps_it_in_the_first_cue() {
+        let entries = map_response(&fish_excerpt_response(), &window(0, 16_000), "bob");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].start, 0.1);
+        assert!(entries[0].text.starts_with("<|speaker:0|> The lighthouse"));
+        assert!(entries[1..].iter().all(|e| !e.text.contains("<|")));
+    }
+
+    #[test]
+    fn test_split_control_token_goes_with_the_following_cue() {
+        let words = timed(&[("Hello", 0.0, 4.0), ("world", 4.0, 8.0), ("Bye", 9.0, 12.0)]);
+        let cues = split_long_segment(
+            "<|speaker:0|> Hello world. <|speaker:1|>Bye. <|endoftext|>",
+            &words,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(
+            cues,
+            vec![
+                cue(0.0, 8.0, "<|speaker:0|> Hello world."),
+                cue(9.0, 12.0, "<|speaker:1|>Bye. <|endoftext|>")
+            ]
+        );
     }
 
     #[test]
