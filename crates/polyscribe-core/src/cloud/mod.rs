@@ -376,6 +376,22 @@ struct TranscriptionResponse {
     segments: Vec<TranscriptionSegment>,
     #[serde(default)]
     language: Option<String>,
+    // Per-word times, relative to the upload. Only some models (fish-audio)
+    // send them, next to segments that may span the whole upload.
+    #[serde(default)]
+    words: Vec<TranscriptionWord>,
+}
+
+/// One word of the transcript, with its times in seconds relative to the
+/// uploaded chunk. The text carries no punctuation.
+#[derive(Debug, Deserialize)]
+struct TranscriptionWord {
+    #[serde(default)]
+    word: Option<String>,
+    #[serde(default)]
+    start: Option<f64>,
+    #[serde(default)]
+    end: Option<f64>,
 }
 
 /// One segment of the transcript, with its times in seconds relative to the
@@ -456,6 +472,171 @@ fn scan_token_inner(inner: &str) -> TokenScan {
     TokenScan::Broken(inner.len())
 }
 
+/// Segments longer than this many seconds are split into cues when the
+/// response has word times for them.
+const SPLIT_SEGMENT_MIN_SECS: f64 = 15.0;
+
+/// A cue is cut at the end of a sentence only once it is at least this many
+/// seconds long.
+const CUE_MIN_SECS: f64 = 3.0;
+
+/// A cue is cut at a word boundary before it would exceed this many seconds,
+/// even inside a sentence. A single word longer than this stays whole.
+const CUE_MAX_SECS: f64 = 10.0;
+
+/// A word of the response with its text reduced to what is compared when
+/// aligning it with the segment text.
+#[derive(Debug, Clone, PartialEq)]
+struct TimedWord {
+    norm: String,
+    start: f64,
+    end: f64,
+}
+
+/// A piece of a split segment, with times shifted by the window offset.
+#[derive(Debug, Clone, PartialEq)]
+struct Cue {
+    start: f64,
+    end: f64,
+    text: String,
+}
+
+/// Lowercase text without everything but letters and digits, so that the
+/// punctuation and casing of the segment text do not matter when comparing
+/// it with the words.
+fn normalize(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The words with usable times and text whose middle lies inside the
+/// segment, in response order.
+fn timed_words_within(words: &[TranscriptionWord], start: f64, end: f64) -> Vec<TimedWord> {
+    words
+        .iter()
+        .filter_map(|w| {
+            let (Some(text), Some(ws), Some(we)) = (&w.word, w.start, w.end) else {
+                return None;
+            };
+            let norm = normalize(text);
+            let middle = (ws + we) / 2.0;
+            (!norm.is_empty() && ws.is_finite() && we >= ws && (start..=end).contains(&middle))
+                .then_some(TimedWord {
+                    norm,
+                    start: ws,
+                    end: we,
+                })
+        })
+        .collect()
+}
+
+/// Whether a whitespace token ends a sentence: it ends in `.`, `?` or `!`,
+/// optionally followed by closing quotes or brackets.
+fn ends_sentence(token: &str) -> bool {
+    token
+        .trim_end_matches(['"', '\'', ')', ']', '}', '\u{bb}', '\u{201d}', '\u{2019}'])
+        .ends_with(['.', '?', '!'])
+}
+
+/// Consume the words that spell `norm`: one or several in a row, so a token
+/// like `end-to-end` matches three words. Returns the start of the first
+/// and the end of the last. `None` when the words run out or do not match.
+fn take_words<'a>(
+    words: &mut impl Iterator<Item = &'a TimedWord>,
+    norm: &str,
+) -> Option<(f64, f64)> {
+    let first = words.next()?;
+    let mut joined = first.norm.clone();
+    let mut end = first.end;
+    while joined.len() < norm.len() {
+        if !norm.starts_with(&joined) {
+            return None;
+        }
+        let next = words.next()?;
+        joined.push_str(&next.norm);
+        end = next.end;
+    }
+    (joined == norm).then_some((first.start, end))
+}
+
+fn push_token(text: &mut String, token: &str) {
+    if !text.is_empty() {
+        text.push(' ');
+    }
+    text.push_str(token);
+}
+
+/// Split the text of one long segment into cues with the word times.
+///
+/// The whitespace tokens of `text` are aligned with `words` in order by
+/// their normalized forms. A token without letters or digits (lone
+/// punctuation) and a bracketed annotation such as `[emphasis]`, which may
+/// span several tokens, have no time and join the following cue. A cue ends after a sentence end once it is
+/// [`CUE_MIN_SECS`] long, and before the word that would make it longer than
+/// [`CUE_MAX_SECS`]. Times are shifted by `offset`.
+///
+/// Returns `None` when the alignment fails anywhere, so the caller keeps
+/// the segment as it is and no text is lost.
+fn split_long_segment(text: &str, words: &[TimedWord], offset: f64) -> Option<Vec<Cue>> {
+    let mut remaining = words.iter();
+    let mut cues = Vec::new();
+    let mut open: Option<Cue> = None;
+    let mut pending: Vec<&str> = Vec::new();
+    let mut in_annotation = false;
+    for token in text.split_whitespace() {
+        in_annotation |= token.starts_with('[');
+        if in_annotation {
+            in_annotation = !token
+                .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+                .ends_with(']');
+            pending.push(token);
+            continue;
+        }
+        let norm = normalize(token);
+        if norm.is_empty() {
+            pending.push(token);
+            continue;
+        }
+        let (start, end) = take_words(&mut remaining, &norm)?;
+        if let Some(cue) = open.take_if(|cue| end - cue.start > CUE_MAX_SECS) {
+            cues.push(cue);
+        }
+        let cue = open.get_or_insert_with(|| Cue {
+            start,
+            end,
+            text: String::new(),
+        });
+        for held in pending.drain(..) {
+            push_token(&mut cue.text, held);
+        }
+        push_token(&mut cue.text, token);
+        cue.end = end;
+        if ends_sentence(token) && cue.end - cue.start >= CUE_MIN_SECS {
+            cues.extend(open.take());
+        }
+    }
+    if remaining.next().is_some() {
+        return None;
+    }
+    if !pending.is_empty() {
+        let last = open.as_mut().or_else(|| cues.last_mut())?;
+        for held in pending {
+            push_token(&mut last.text, held);
+        }
+    }
+    cues.extend(open);
+    if cues.iter().any(|cue| cue.end <= cue.start) {
+        return None;
+    }
+    for cue in &mut cues {
+        cue.start += offset;
+        cue.end += offset;
+    }
+    (!cues.is_empty()).then_some(cues)
+}
+
 /// Map a chunk response to output entries.
 ///
 /// Segment timestamps of the response are relative to the chunk, so they are
@@ -477,6 +658,19 @@ fn map_response(
         let text = strip_control_tokens(text);
         if text.is_empty() || !start.is_finite() || !end.is_finite() || end <= start {
             continue;
+        }
+        if end - start > SPLIT_SEGMENT_MIN_SECS {
+            let words = timed_words_within(&response.words, *start, *end);
+            if let Some(cues) = split_long_segment(&text, &words, offset) {
+                entries.extend(cues.into_iter().map(|cue| OutputEntry {
+                    id: 0,
+                    speaker: speaker.to_string(),
+                    start: cue.start,
+                    end: cue.end,
+                    text: cue.text,
+                }));
+                continue;
+            }
         }
         entries.push(OutputEntry {
             id: 0,
@@ -1313,6 +1507,254 @@ mod tests {
         assert_eq!(entries[0].text, "Hello");
         assert_eq!(entries[0].start, 0.0);
         assert_eq!(entries[0].end, 2.0);
+    }
+
+    fn timed(list: &[(&str, f64, f64)]) -> Vec<TimedWord> {
+        list.iter()
+            .map(|&(word, start, end)| TimedWord {
+                norm: normalize(word),
+                start,
+                end,
+            })
+            .collect()
+    }
+
+    /// Words of one second each, starting at `start`.
+    fn one_second_words(text: &str, start: f64) -> Vec<TimedWord> {
+        text.split_whitespace()
+            .enumerate()
+            .map(|(i, word)| TimedWord {
+                norm: normalize(word),
+                start: start + i as f64,
+                end: start + i as f64 + 1.0,
+            })
+            .collect()
+    }
+
+    fn cue(start: f64, end: f64, text: &str) -> Cue {
+        Cue {
+            start,
+            end,
+            text: text.to_string(),
+        }
+    }
+
+    // First 21 s of a real fish-audio response (309 s upload, one segment).
+    const FISH_EXCERPT_WORDS: &str = r#"[{"word":"The","start":0.1,"end":0.18},{"word":"lighthouse","start":0.18,"end":0.74},{"word":"on","start":0.74,"end":0.9},{"word":"the","start":0.9,"end":0.98},{"word":"northern","start":0.98,"end":1.46},{"word":"cliff","start":1.46,"end":1.86},{"word":"was","start":1.94,"end":2.18},{"word":"built","start":2.18,"end":2.42},{"word":"in","start":2.42,"end":2.58},{"word":"1892","start":2.66,"end":3.54},{"word":"by","start":4.26,"end":4.42},{"word":"a","start":4.42,"end":4.5},{"word":"stonemason","start":4.5,"end":5.3},{"word":"named","start":5.3,"end":5.62},{"word":"Walter","start":5.62,"end":6.1},{"word":"Hale","start":6.1,"end":6.58},{"word":"He","start":7.06,"end":7.22},{"word":"carried","start":7.22,"end":7.62},{"word":"every","start":7.78,"end":8.1},{"word":"block","start":8.1,"end":8.5},{"word":"up","start":8.58,"end":8.74},{"word":"the","start":8.74,"end":8.82},{"word":"narrow","start":8.82,"end":9.22},{"word":"path","start":9.22,"end":9.62},{"word":"himself","start":9.62,"end":10.26},{"word":"using","start":10.58,"end":10.9},{"word":"a","start":10.9,"end":10.98},{"word":"cart","start":10.98,"end":11.38},{"word":"pulled","start":11.46,"end":11.78},{"word":"by","start":11.78,"end":11.94},{"word":"two","start":12.02,"end":12.34},{"word":"gray","start":12.34,"end":12.74},{"word":"horses","start":12.74,"end":13.38},{"word":"The","start":14.02,"end":14.1},{"word":"keepers","start":14.1,"end":14.58},{"word":"who","start":14.58,"end":14.66},{"word":"followed","start":14.66,"end":15.14},{"word":"him","start":15.14,"end":15.38},{"word":"wrote","start":15.46,"end":15.7},{"word":"daily","start":15.78,"end":16.1},{"word":"notes","start":16.1,"end":16.5},{"word":"about","start":16.5,"end":16.82},{"word":"the","start":16.82,"end":16.82},{"word":"weather","start":16.82,"end":17.38},{"word":"the","start":17.7,"end":17.78},{"word":"passing","start":17.78,"end":18.26},{"word":"ships","start":18.26,"end":18.74},{"word":"and","start":18.9,"end":19.06},{"word":"the","start":19.06,"end":19.14},{"word":"birds","start":19.14,"end":19.62},{"word":"that","start":19.62,"end":19.78},{"word":"nested","start":19.78,"end":20.26},{"word":"in","start":20.26,"end":20.34},{"word":"the","start":20.34,"end":20.42},{"word":"rocks","start":20.42,"end":20.82},{"word":"below","start":20.82,"end":21.38}]"#;
+    const FISH_EXCERPT_TEXT: &str = "<|speaker:0|> The lighthouse on the northern cliff was built in 1892 by a stonemason named Walter Hale. He carried [emphasis] every block up the narrow path himself, using a cart pulled by two gray horses. The keepers who followed him wrote daily notes about the weather, the passing ships, and the birds that nested in the rocks below.";
+
+    fn fish_excerpt_response() -> TranscriptionResponse {
+        let json = format!(
+            r#"{{"segments":[{{"id":0,"text":"{FISH_EXCERPT_TEXT}","start":0.1,"end":21.38}}],"words":{FISH_EXCERPT_WORDS}}}"#
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[test]
+    fn test_split_realistic_fish_segment_into_sentences() {
+        let entries = map_response(&fish_excerpt_response(), &window(0, 16_000), "bob");
+        let got: Vec<_> = entries
+            .iter()
+            .map(|e| (e.start, e.end, e.text.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    0.1,
+                    6.58,
+                    "The lighthouse on the northern cliff was built in 1892 by a stonemason named Walter Hale."
+                ),
+                (
+                    7.06,
+                    13.38,
+                    "He carried [emphasis] every block up the narrow path himself, using a cart pulled by two gray horses."
+                ),
+                (
+                    14.02,
+                    21.38,
+                    "The keepers who followed him wrote daily notes about the weather, the passing ships, and the birds that nested in the rocks below."
+                ),
+            ]
+        );
+        assert!(entries.iter().all(|e| e.speaker == "bob"));
+    }
+
+    #[test]
+    fn test_split_applies_the_window_offset() {
+        // The window starts at 600 s.
+        let entries = map_response(&fish_excerpt_response(), &window(9_600_000, 16_000), "bob");
+        assert_eq!(entries.len(), 3);
+        assert!((entries[0].start - 600.1).abs() < 1e-9);
+        assert!((entries[2].end - 621.38).abs() < 1e-9);
+        let cues = split_long_segment(
+            "Hello there. Bye now.",
+            &timed(&[
+                ("Hello", 1.0, 2.0),
+                ("there", 2.0, 4.5),
+                ("Bye", 5.0, 6.0),
+                ("now", 6.0, 8.0),
+            ]),
+            30.0,
+        )
+        .unwrap();
+        assert_eq!(
+            cues,
+            vec![cue(31.0, 34.5, "Hello there."), cue(35.0, 38.0, "Bye now.")]
+        );
+    }
+
+    #[test]
+    fn test_split_keeps_text_without_words_unchanged() {
+        let response: TranscriptionResponse =
+            serde_json::from_str(r#"{"segments":[{"text":"One. Two.","start":0.0,"end":40.0}]}"#)
+                .unwrap();
+        let entries = map_response(&response, &window(0, 16_000), "bob");
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].start, entries[0].end), (0.0, 40.0));
+        assert_eq!(entries[0].text, "One. Two.");
+    }
+
+    #[test]
+    fn test_split_leaves_short_segments_alone() {
+        let json = format!(
+            r#"{{"segments":[{{"text":"{FISH_EXCERPT_TEXT}","start":0.1,"end":15.0}}],"words":{FISH_EXCERPT_WORDS}}}"#
+        );
+        let response: TranscriptionResponse = serde_json::from_str(&json).unwrap();
+        let entries = map_response(&response, &window(0, 16_000), "bob");
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].start, entries[0].end), (0.1, 15.0));
+    }
+
+    #[test]
+    fn test_split_keeps_the_segment_when_the_alignment_fails() {
+        let json = format!(
+            r#"{{"segments":[{{"text":"{}","start":0.1,"end":21.38}}],"words":{FISH_EXCERPT_WORDS}}}"#,
+            FISH_EXCERPT_TEXT.replace("northern", "southern")
+        );
+        let response: TranscriptionResponse = serde_json::from_str(&json).unwrap();
+        let entries = map_response(&response, &window(0, 16_000), "bob");
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].start, entries[0].end), (0.1, 21.38));
+        assert!(entries[0].text.contains("southern"));
+    }
+
+    #[test]
+    fn test_split_ignores_words_outside_the_segment() {
+        let json = format!(
+            r#"{{"segments":[{{"text":"{FISH_EXCERPT_TEXT}","start":0.1,"end":21.38}},{{"text":"Elsewhere.","start":30.0,"end":50.0}}],"words":{FISH_EXCERPT_WORDS}}}"#
+        );
+        let response: TranscriptionResponse = serde_json::from_str(&json).unwrap();
+        let entries = map_response(&response, &window(0, 16_000), "bob");
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[3].text, "Elsewhere.");
+    }
+
+    #[test]
+    fn test_split_words_missing_fields_are_tolerated() {
+        let response: TranscriptionResponse =
+            serde_json::from_str(r#"{"words":[{"word":"a"},{"start":1.0},{}]}"#).unwrap();
+        assert_eq!(response.words.len(), 3);
+        assert!(timed_words_within(&response.words, 0.0, 10.0).is_empty());
+    }
+
+    #[test]
+    fn test_split_text_token_may_cover_several_words() {
+        let words = timed(&[
+            ("A", 0.0, 1.0),
+            ("well", 1.0, 2.0),
+            ("known", 2.0, 3.0),
+            ("end", 3.0, 4.0),
+            ("to", 4.0, 5.0),
+            ("end", 5.0, 6.0),
+            ("test", 6.0, 7.0),
+        ]);
+        let cues = split_long_segment("A well-known end-to-end test.", &words, 0.0).unwrap();
+        assert_eq!(cues, vec![cue(0.0, 7.0, "A well-known end-to-end test.")]);
+        let cues = split_long_segment("A well-known. End-to-end test.", &words, 0.0).unwrap();
+        assert_eq!(
+            cues,
+            vec![
+                cue(0.0, 3.0, "A well-known."),
+                cue(3.0, 7.0, "End-to-end test.")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_split_annotation_token_goes_with_the_following_cue() {
+        let words = timed(&[("Hello", 0.0, 4.0), ("world", 4.0, 8.0), ("Bye", 9.0, 12.0)]);
+        let cues = split_long_segment("Hello world. [laughs] - Bye.", &words, 0.0).unwrap();
+        assert_eq!(
+            cues,
+            vec![
+                cue(0.0, 8.0, "Hello world."),
+                cue(9.0, 12.0, "[laughs] - Bye.")
+            ]
+        );
+        let cues = split_long_segment("Hello world. [a soft laugh]. Bye.", &words, 0.0).unwrap();
+        assert_eq!(cues[1], cue(9.0, 12.0, "[a soft laugh]. Bye."));
+        let cues = split_long_segment("Hello world. Bye. [end]", &words, 0.0).unwrap();
+        assert_eq!(
+            cues,
+            vec![cue(0.0, 8.0, "Hello world."), cue(9.0, 12.0, "Bye. [end]")]
+        );
+    }
+
+    #[test]
+    fn test_split_fails_on_a_mismatch_or_leftover_words() {
+        let words = timed(&[("Hello", 0.0, 1.0), ("world", 1.0, 2.0)]);
+        assert!(split_long_segment("Hello there", &words, 0.0).is_none());
+        assert!(split_long_segment("Hello world again", &words, 0.0).is_none());
+        assert!(split_long_segment("Hello", &words, 0.0).is_none());
+        assert!(split_long_segment("Hello world", &[], 0.0).is_none());
+        assert!(split_long_segment("[music]", &words, 0.0).is_none());
+    }
+
+    #[test]
+    fn test_split_does_not_cut_a_sentence_before_the_minimum_length() {
+        let text = "Yes. No.";
+        let cues = split_long_segment(text, &one_second_words(text, 0.0), 0.0).unwrap();
+        assert_eq!(cues, vec![cue(0.0, 2.0, "Yes. No.")]);
+        let text = "Yes. No. Maybe so. Done. Again.";
+        let cues = split_long_segment(text, &one_second_words(text, 0.0), 0.0).unwrap();
+        assert_eq!(
+            cues,
+            vec![
+                cue(0.0, 4.0, "Yes. No. Maybe so."),
+                cue(4.0, 6.0, "Done. Again.")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_split_cuts_after_closing_quotes_and_brackets() {
+        let text = "She said \"go now.\" Then (quietly) left. Fine!)";
+        let cues = split_long_segment(text, &one_second_words(text, 0.0), 0.0).unwrap();
+        let texts: Vec<_> = cues.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["She said \"go now.\"", "Then (quietly) left.", "Fine!)"]
+        );
+    }
+
+    #[test]
+    fn test_split_forces_a_cut_inside_a_long_sentence() {
+        let text = (1..=25)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+            + ".";
+        let cues = split_long_segment(&text, &one_second_words(&text, 5.0), 0.0).unwrap();
+        assert_eq!(cues.len(), 3);
+        assert!(cues.iter().all(|c| c.end - c.start <= CUE_MAX_SECS));
+        assert_eq!(cues[0], cue(5.0, 15.0, "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10"));
+        let joined = cues
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(joined, text);
     }
 
     #[test]

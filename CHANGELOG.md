@@ -14,6 +14,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 ### Changed
 - Cloud: `--provider openrouter` uploads 300 s windows instead of 30 s, so one hour of audio takes 12 requests instead of 120 against OpenRouter's request limits. Mistral keeps 30 s windows.
 - Cloud: an HTTP 429 with a reset hint (`Retry-After`, or OpenRouter's `X-RateLimit-Reset`) is waited out when the reset is at most 65 s away, instead of the fixed backoff. A later reset, such as OpenRouter's daily free-model limit, fails at once and says how long until it resets.
+- Cloud: a segment longer than 15 s is split into cues of at most 10 s at sentence ends when the response has per-word times for it. The `fish-audio` models on OpenRouter return one segment per 5-minute upload, which made SRT output useless. Without words, or when they do not line up with the text, the segment stays as returned.
 
 ### Fixed
 - Cloud: error bodies of the transcription API are cut at 500 characters without a spurious `...` on shorter non-ASCII bodies.
