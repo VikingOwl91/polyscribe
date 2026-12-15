@@ -4,7 +4,7 @@
 //!
 //! [`FallbackBackend`] tries a primary backend (typically the Mistral cloud
 //! engine) and, when that fails, warns on stderr and continues with a
-//! lazily built local backend (whisper, selected via [`select_backend`]).
+//! lazily built local backend (whisper).
 //! The fallback is sticky: after the first error the rest of the run stays
 //! on the fallback, so a failing cloud does not cause repeated slow
 //! failures. The fallback only ever goes towards the local engine; there is
@@ -15,7 +15,7 @@ use std::path::Path;
 use anyhow::anyhow;
 
 use crate::OutputEntry;
-use crate::backend::{BackendKind, TranscribeBackend, select_backend};
+use crate::backend::{BackendKind, TranscribeBackend};
 use crate::prelude::*;
 
 /// Lazily builds the fallback backend on the first primary error.
@@ -47,18 +47,6 @@ impl FallbackBackend {
         + 'static,
     ) -> Self {
         Self::with_notifier(primary, fallback_factory, |msg| crate::ui::warn(msg))
-    }
-
-    /// A cloud primary with a local whisper fallback, selected the same way
-    /// the `transcribe` command selects its whisper backend.
-    pub fn with_local_whisper_fallback(
-        primary: Box<dyn TranscribeBackend + Send + Sync>,
-        requested: BackendKind,
-        verbose: bool,
-    ) -> Self {
-        Self::new(primary, move || {
-            Ok(select_backend(requested, verbose)?.backend)
-        })
     }
 
     /// Like [`FallbackBackend::new`], with a custom sink for the fallback
