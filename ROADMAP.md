@@ -18,6 +18,7 @@ This file is the single roadmap in the repository (alongside [CHANGELOG.md](CHAN
 
 - **Default config template & CLI (`config default` / `config init`):** generate a commented `config.toml` from the CLI (`--force` to reset) and ship `config.example.toml` for system packages (`/usr/share/doc/polyscribe/`).
 - **Cloud speaker diarization:** add `--diarize` for `voxtral-cloud` (and `youtube`) carrying `speaker_id` through txt, srt, and json outputs; evaluate local diarization options later.
+- **`--engine auto` for every cloud provider:** `auto` picks `voxtral-cloud` only when the `mistral_token` file exists, so OpenRouter and keyring-stored keys never count. Let it use the configured `provider`/`model` when that provider's key is in the keyring or token file (an env var alone stays ignored, since other tools set those too), and stop asking a provider that refused with a permanent error such as HTTP 401 or 402 (expired subscription) instead of uploading to it on every run.
 - **Window boundary VAD & live window quality:** replace signal-level boundary heuristics with a real voice activity signal and improve `record` live-window word error rate without extra decode cost.
 - **Reproducible ASR benchmarks & backend matrix:** benchmark download/decode/inference/postprocessing separately (RTF, WER/CER, RAM/VRAM) across Whisper backends, Voxtral Cloud, and candidate local engines such as Parakeet.
 - **YouTube live cookie/bot-check smoke check:** keep a manual/non-offline regression check complementing the offline test suite in `youtube_offline.rs`.
