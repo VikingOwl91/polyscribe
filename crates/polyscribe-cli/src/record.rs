@@ -29,8 +29,10 @@ use anyhow::{Context, Result, anyhow};
 use polyscribe_core::OutputEntry;
 use polyscribe_core::backend::{BackendKind, Language, ModelSession, transcribe_stream};
 use polyscribe_core::capture::{CaptureConfig, PcmFormat, PipeWireCapture, list_devices};
+use polyscribe_core::cleanup::Cleanup;
 use polyscribe_core::stream::{CancellationToken, LiveWindowPolicy, StreamEvent, WindowPolicy};
 
+use crate::cleanup::whisper_model_id;
 use crate::cli::GpuBackend;
 
 /// Arguments for the `record` subcommand.
@@ -43,6 +45,8 @@ pub struct RecordArgs {
     pub gpu_backend: GpuBackend,
     /// Whether the transcript is written as JSON objects.
     pub json: bool,
+    /// Text cleanup of the segments, keyed by the model file name.
+    pub cleanup: Cleanup,
 }
 
 /// The flag that the signal handler sets.
@@ -89,10 +93,12 @@ pub fn run(args: RecordArgs) -> Result<()> {
         polyscribe_core::backend::select_backend(requested, polyscribe_core::verbose_level() > 0)?;
     polyscribe_core::dlog!(1, "Using backend: {:?}", selection.chosen);
 
-    let mut session = match &args.model {
-        Some(model) => ModelSession::with_model(resolve_model(model)?),
+    let model_path = args.model.as_deref().map(resolve_model).transpose()?;
+    let mut session = match &model_path {
+        Some(path) => ModelSession::with_model(path.clone()),
         None => ModelSession::new(),
     };
+    let model_id = model_id(&args.cleanup, model_path.as_deref());
 
     let language = match &args.language {
         Some(code) => Language::Explicit(normalize_language(code)?),
@@ -170,12 +176,15 @@ pub fn run(args: RecordArgs) -> Result<()> {
                 StreamEvent::SegmentProvisional { entry } => {
                     // The text may still change, so it goes to the standard
                     // error and not to the transcript.
-                    if show_provisional {
+                    if show_provisional
+                        && let Some(entry) = cleaned_segment(&args.cleanup, &model_id, entry)
+                    {
                         eprintln!("… {}", entry.text);
                     }
                 }
                 StreamEvent::SegmentFinalized { entry } => {
                     if output_error.is_none()
+                        && let Some(entry) = cleaned_segment(&args.cleanup, &model_id, entry)
                         && let Err(error) = writer.write(&entry)
                     {
                         output_error = Some(error.context("the transcript could not be written"));
@@ -217,6 +226,27 @@ pub fn run(args: RecordArgs) -> Result<()> {
         polyscribe_core::dlog!(1, "detected language: {language}");
     }
     Ok(())
+}
+
+/// The id of the model that transcribes the recording, for the cleanup
+/// rules: the file name of the model file. Without rules nothing is looked
+/// up; when the model cannot be found, the run fails when it loads it, so the
+/// id is empty here and only matches rules without globs.
+fn model_id(cleanup: &Cleanup, model_path: Option<&std::path::Path>) -> String {
+    if cleanup.is_empty() {
+        return String::new();
+    }
+    match model_path {
+        Some(path) => whisper_model_id(path),
+        None => polyscribe_core::find_model_file()
+            .map(|path| whisper_model_id(&path))
+            .unwrap_or_default(),
+    }
+}
+
+/// The segment after the cleanup, or `None` when its text became empty.
+fn cleaned_segment(cleanup: &Cleanup, model_id: &str, entry: OutputEntry) -> Option<OutputEntry> {
+    cleanup.apply_entries(model_id, vec![entry]).pop()
 }
 
 /// The program that captures the audio.
@@ -497,6 +527,60 @@ impl SegmentWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn segment(text: &str) -> OutputEntry {
+        OutputEntry {
+            id: 0,
+            speaker: "speaker".to_string(),
+            start: 0.0,
+            end: 1.0,
+            text: text.to_string(),
+        }
+    }
+
+    fn token_cleanup(model_glob: &str) -> Cleanup {
+        use polyscribe_core::cleanup::{CleanupConfig, CleanupRule};
+        let config = CleanupConfig {
+            presets: Vec::new(),
+            rule: vec![CleanupRule {
+                models: vec![model_glob.to_string()],
+                pattern: r"<\|[a-z]+\|>".to_string(),
+                replace: String::new(),
+            }],
+        };
+        Cleanup::compile(&config, &[]).unwrap()
+    }
+
+    #[test]
+    fn segments_are_cleaned_with_the_rules_of_the_model_file() {
+        let cleanup = token_cleanup("ggml-*");
+        let id = model_id(
+            &cleanup,
+            Some(std::path::Path::new("/models/ggml-base.bin")),
+        );
+        assert_eq!(id, "ggml-base.bin");
+        let cleaned = cleaned_segment(&cleanup, &id, segment("hi <|noise|> there")).unwrap();
+        assert_eq!(cleaned.text, "hi there");
+        assert_eq!(cleaned.speaker, "speaker");
+
+        let other = model_id(&cleanup, Some(std::path::Path::new("/models/other.bin")));
+        let kept = cleaned_segment(&cleanup, &other, segment("hi <|noise|> there")).unwrap();
+        assert_eq!(kept.text, "hi <|noise|> there");
+    }
+
+    #[test]
+    fn a_segment_that_becomes_empty_is_dropped() {
+        let cleanup = token_cleanup("*");
+        assert!(cleaned_segment(&cleanup, "ggml-base.bin", segment("<|noise|>")).is_none());
+    }
+
+    #[test]
+    fn without_rules_segments_and_the_model_lookup_are_untouched() {
+        let cleanup = Cleanup::none();
+        assert_eq!(model_id(&cleanup, None), "");
+        let kept = cleaned_segment(&cleanup, "", segment(" <|noise|> ")).unwrap();
+        assert_eq!(kept.text, " <|noise|> ");
+    }
 
     #[test]
     fn the_language_code_is_normalized() {

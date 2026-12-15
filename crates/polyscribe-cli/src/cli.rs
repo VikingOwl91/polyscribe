@@ -156,6 +156,22 @@ pub enum KeyCmd {
     Status,
 }
 
+/// The text cleanup of one run. Transcripts are raw unless config.toml or
+/// these flags say otherwise.
+#[derive(Debug, Clone, Default, Args)]
+pub struct CleanupOpts {
+    /// Apply a shipped cleanup preset to this run, on top of config.toml.
+    /// Repeatable. Presets: control-tokens (model control tokens such as
+    /// <|speaker:0|>), audio-events (bracketed annotations such as [music]).
+    #[arg(long, value_name = "PRESET")]
+    pub cleanup: Vec<String>,
+
+    /// Keep the transcript raw: no text cleanup at all for this run, and
+    /// the [cleanup] table of config.toml is ignored.
+    #[arg(long, conflicts_with = "cleanup")]
+    pub raw: bool,
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct OutputOpts {
     /// Request structured JSON where supported; suppress decorative logs
@@ -262,6 +278,9 @@ pub enum Commands {
         #[arg(long, default_value_t = 0, hide = true)]
         gpu_layers: usize,
 
+        #[command(flatten)]
+        cleanup: CleanupOpts,
+
         /// Input paths: audio/video files or JSON transcripts
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
@@ -299,6 +318,9 @@ pub enum Commands {
         /// (gpu-cuda, gpu-hip). Defaults to config.toml `gpu_backend` or `auto`.
         #[arg(long, value_enum)]
         gpu_backend: Option<GpuBackend>,
+
+        #[command(flatten)]
+        cleanup: CleanupOpts,
     },
 
     /// Manage Whisper GGUF models (Hugging Face)
@@ -413,6 +435,9 @@ pub enum Commands {
         /// (gpu-cuda, gpu-hip). Defaults to config.toml `gpu_backend` or `auto`.
         #[arg(long, value_enum)]
         gpu_backend: Option<GpuBackend>,
+
+        #[command(flatten)]
+        cleanup: CleanupOpts,
     },
 }
 
@@ -543,6 +568,76 @@ mod tests {
     }
 
     #[test]
+    fn test_cleanup_flags_are_repeatable_on_transcribe_record_and_youtube() {
+        let cli = Cli::try_parse_from([
+            "polyscribe",
+            "transcribe",
+            "--cleanup",
+            "control-tokens",
+            "--cleanup",
+            "audio-events",
+            "a.json",
+        ])
+        .unwrap();
+        let Commands::Transcribe { cleanup, .. } = cli.command else {
+            panic!("expected transcribe command");
+        };
+        assert_eq!(cleanup.cleanup, ["control-tokens", "audio-events"]);
+        assert!(!cleanup.raw);
+
+        let cli =
+            Cli::try_parse_from(["polyscribe", "record", "--cleanup", "audio-events"]).unwrap();
+        let Commands::Record { cleanup, .. } = cli.command else {
+            panic!("expected record command");
+        };
+        assert_eq!(cleanup.cleanup, ["audio-events"]);
+
+        let cli = Cli::try_parse_from([
+            "polyscribe",
+            "youtube",
+            "https://youtu.be/dQw4w9WgXcQ",
+            "--raw",
+        ])
+        .unwrap();
+        let Commands::YouTube { cleanup, .. } = cli.command else {
+            panic!("expected youtube command");
+        };
+        assert!(cleanup.raw);
+        assert!(cleanup.cleanup.is_empty());
+    }
+
+    #[test]
+    fn test_raw_conflicts_with_cleanup() {
+        for args in [
+            [
+                "transcribe",
+                "--raw",
+                "--cleanup",
+                "control-tokens",
+                "a.json",
+            ]
+            .as_slice(),
+            ["record", "--cleanup", "control-tokens", "--raw"].as_slice(),
+            [
+                "youtube",
+                "https://youtu.be/dQw4w9WgXcQ",
+                "--raw",
+                "--cleanup",
+                "audio-events",
+            ]
+            .as_slice(),
+        ] {
+            let argv = std::iter::once("polyscribe").chain(args.iter().copied());
+            let err = Cli::try_parse_from(argv).expect_err("--raw must conflict with --cleanup");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn test_engine_values() {
         for value in ["whisper", "voxtral-cloud", "cloud", "auto"] {
             let cli = Cli::try_parse_from([
@@ -631,10 +726,14 @@ mod tests {
             window,
             output,
             gpu_backend,
+            cleanup,
         } = cli.command
         else {
             panic!("expected the record command");
         };
+        // Transcripts are raw unless the flags or config.toml say otherwise.
+        assert!(cleanup.cleanup.is_empty());
+        assert!(!cleanup.raw);
         // The language is selected automatically when no language is given.
         assert!(language.is_none());
         assert!(model.is_none());

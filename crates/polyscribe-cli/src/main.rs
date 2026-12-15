@@ -1,3 +1,4 @@
+mod cleanup;
 mod cli;
 mod key;
 mod output;
@@ -129,9 +130,11 @@ fn main() -> Result<()> {
             yes,
             gpu_backend,
             gpu_layers,
+            cleanup: cleanup_opts,
             inputs,
         } => {
             let config = polyscribe_core::config::ConfigService::load()?;
+            let cleanup = cleanup::build(&config, &cleanup_opts)?;
             let engine = engine
                 .or_else(|| config.engine.map(cli::Engine::from))
                 .unwrap_or(cli::DEFAULT_ENGINE);
@@ -155,6 +158,7 @@ fn main() -> Result<()> {
                 yes,
                 gpu_backend,
                 gpu_layers,
+                cleanup,
                 inputs,
             })
         }
@@ -166,8 +170,10 @@ fn main() -> Result<()> {
             window,
             output,
             gpu_backend,
+            cleanup: cleanup_opts,
         } => {
             let config = polyscribe_core::config::ConfigService::load()?;
+            let cleanup = cleanup::build(&config, &cleanup_opts)?;
             let gpu_backend = gpu_backend
                 .or_else(|| config.gpu_backend.map(cli::GpuBackend::from))
                 .unwrap_or(cli::GpuBackend::Auto);
@@ -180,6 +186,7 @@ fn main() -> Result<()> {
                 output,
                 gpu_backend,
                 json: matches!(output_mode, OutputMode::Json),
+                cleanup,
             })
         }
 
@@ -736,8 +743,10 @@ fn main() -> Result<()> {
             model,
             yes,
             gpu_backend,
+            cleanup: cleanup_opts,
         } => {
             let config = polyscribe_core::config::ConfigService::load()?;
+            let cleanup = cleanup::build(&config, &cleanup_opts)?;
             let engine = engine
                 .or_else(|| config.engine.map(cli::Engine::from))
                 .unwrap_or(cli::DEFAULT_ENGINE);
@@ -766,6 +775,7 @@ fn main() -> Result<()> {
                 model,
                 yes,
                 gpu_backend,
+                cleanup,
             )
         }
     }

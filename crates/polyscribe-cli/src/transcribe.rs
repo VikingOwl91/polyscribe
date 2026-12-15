@@ -12,6 +12,7 @@ use anyhow::{Context, Result, anyhow};
 use polyscribe_core::backend::{
     BackendKind, TranscribeBackend, collect_entries_for_input, select_backend,
 };
+use polyscribe_core::cleanup::Cleanup;
 use polyscribe_core::cloud::{CloudBackend, MISTRAL};
 use polyscribe_core::fallback::FallbackBackend;
 use polyscribe_core::output::{
@@ -20,6 +21,7 @@ use polyscribe_core::output::{
 use polyscribe_core::ui::progress::{ProgressReporter, TranscriptProgress};
 use polyscribe_core::{date_prefix, normalize_lang_code};
 
+use crate::cleanup::{ModelId, clean_backend};
 use crate::cli::{Engine, GpuBackend, Provider};
 
 /// Arguments for the `transcribe` subcommand.
@@ -36,6 +38,8 @@ pub struct TranscribeArgs {
     pub yes: bool,
     pub gpu_backend: GpuBackend,
     pub gpu_layers: usize,
+    /// Text cleanup of the engine output. JSON inputs are merged as they are.
+    pub cleanup: Cleanup,
     pub inputs: Vec<PathBuf>,
 }
 
@@ -73,6 +77,26 @@ pub fn resolve_engine(engine: Engine) -> ResolvedEngine {
             }
         }
     }
+}
+
+/// A cloud primary with a lazily built local fallback, each cleaned with the
+/// rules of the model that produced the text: after the fallback took over,
+/// the rules of the local model apply and the cloud rules no longer do.
+fn cloud_with_whisper_fallback(
+    primary: Box<dyn TranscribeBackend + Send + Sync>,
+    cloud_model: String,
+    cleanup: &Cleanup,
+    local_model: ModelId,
+    local: impl FnOnce() -> polyscribe_core::prelude::Result<Box<dyn TranscribeBackend + Send + Sync>>
+    + Send
+    + Sync
+    + 'static,
+) -> FallbackBackend {
+    let local_cleanup = cleanup.clone();
+    FallbackBackend::new(
+        clean_backend(primary, cleanup, ModelId::Named(cloud_model)),
+        move || Ok(clean_backend(local()?, &local_cleanup, local_model)),
+    )
 }
 
 pub fn run(args: TranscribeArgs) -> Result<()> {
@@ -136,7 +160,7 @@ pub fn run(args: TranscribeArgs) -> Result<()> {
                     "No GPU backend is compiled into this binary; using the CPU backend. Build with --features gpu-hip for AMD ROCm or --features gpu-cuda for NVIDIA."
                 );
             }
-            sel.backend
+            clean_backend(sel.backend, &args.cleanup, ModelId::LocalWhisper)
         }
         ResolvedEngine::VoxtralCloud => {
             let model = args
@@ -144,7 +168,11 @@ pub fn run(args: TranscribeArgs) -> Result<()> {
                 .clone()
                 .unwrap_or_else(|| MISTRAL.default_model.to_string());
             polyscribe_core::dlog!(1, "Using engine voxtral-cloud with model {model}");
-            Box::new(CloudBackend::new(&MISTRAL, model)?)
+            clean_backend(
+                Box::new(CloudBackend::new(&MISTRAL, model.clone())?),
+                &args.cleanup,
+                ModelId::Named(model),
+            )
         }
         ResolvedEngine::Cloud => {
             let provider = args.provider.preset();
@@ -157,7 +185,11 @@ pub fn run(args: TranscribeArgs) -> Result<()> {
                 "Using engine cloud with provider {} and model {model}",
                 provider.id
             );
-            Box::new(CloudBackend::new(provider, model)?)
+            clean_backend(
+                Box::new(CloudBackend::new(provider, model.clone())?),
+                &args.cleanup,
+                ModelId::Named(model),
+            )
         }
         ResolvedEngine::AutoCloud => {
             if any_audio {
@@ -171,10 +203,12 @@ pub fn run(args: TranscribeArgs) -> Result<()> {
                 1,
                 "Engine auto: token file configured, using voxtral-cloud (model {model}) with a local whisper fallback"
             );
-            Box::new(FallbackBackend::with_local_whisper_fallback(
-                Box::new(CloudBackend::new(&MISTRAL, model)?),
-                requested,
-                verbose,
+            Box::new(cloud_with_whisper_fallback(
+                Box::new(CloudBackend::new(&MISTRAL, model.clone())?),
+                model,
+                &args.cleanup,
+                ModelId::LocalWhisper,
+                move || Ok(select_backend(requested, verbose)?.backend),
             ))
         }
     };
@@ -463,6 +497,84 @@ mod tests {
 
     /// Serializes tests that mutate process environment variables.
     static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+    /// A backend that fails or returns one entry with a control token.
+    struct TokenBackend {
+        fail: bool,
+    }
+
+    impl TranscribeBackend for TokenBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Cpu
+        }
+        fn transcribe(
+            &mut self,
+            _audio_path: &Path,
+            speaker: &str,
+            _language: Option<&str>,
+            _gpu_layers: Option<u32>,
+            _progress: Option<&(dyn Fn(i32) + Send + Sync)>,
+        ) -> polyscribe_core::prelude::Result<Vec<polyscribe_core::OutputEntry>> {
+            if self.fail {
+                return Err(anyhow!("cloud down").into());
+            }
+            Ok(vec![polyscribe_core::OutputEntry {
+                id: 0,
+                speaker: speaker.to_string(),
+                start: 0.0,
+                end: 1.0,
+                text: "hello <|x|> [music] world".to_string(),
+            }])
+        }
+    }
+
+    fn token_cleanup() -> Cleanup {
+        use polyscribe_core::cleanup::{CleanupConfig, CleanupRule};
+        let rule = |model: &str, pattern: &str| CleanupRule {
+            models: vec![model.to_string()],
+            pattern: pattern.to_string(),
+            replace: String::new(),
+        };
+        let config = CleanupConfig {
+            presets: Vec::new(),
+            rule: vec![rule("voxtral-*", r"<\|x\|>"), rule("ggml-*", r"\[music\]")],
+        };
+        Cleanup::compile(&config, &[]).unwrap()
+    }
+
+    fn transcribe_once(backend: &mut FallbackBackend) -> String {
+        backend
+            .transcribe(Path::new("a.wav"), "s", None, None, None)
+            .unwrap()
+            .remove(0)
+            .text
+    }
+
+    #[test]
+    fn test_cloud_output_is_cleaned_with_the_cloud_model_rules() {
+        let mut backend = cloud_with_whisper_fallback(
+            Box::new(TokenBackend { fail: false }),
+            "voxtral-mini-transcribe-3".to_string(),
+            &token_cleanup(),
+            ModelId::Named("ggml-base.bin".to_string()),
+            || panic!("the fallback must not be built when the cloud succeeds"),
+        );
+        assert_eq!(transcribe_once(&mut backend), "hello [music] world");
+        assert!(!backend.fell_back());
+    }
+
+    #[test]
+    fn test_fallback_output_is_cleaned_with_the_local_model_rules() {
+        let mut backend = cloud_with_whisper_fallback(
+            Box::new(TokenBackend { fail: true }),
+            "voxtral-mini-transcribe-3".to_string(),
+            &token_cleanup(),
+            ModelId::Named("ggml-base.bin".to_string()),
+            || Ok(Box::new(TokenBackend { fail: false })),
+        );
+        assert_eq!(transcribe_once(&mut backend), "hello <|x|> world");
+        assert!(backend.fell_back());
+    }
 
     #[test]
     fn test_resolve_engine_explicit_values_pass_through_without_fallback() {

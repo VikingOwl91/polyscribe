@@ -14,6 +14,7 @@ use anyhow::{Context, Result, anyhow};
 use polyscribe_core::backend::{
     BackendKind, ModelSession, TranscribeBackend, select_backend, transcribe_with_decoder_timeout,
 };
+use polyscribe_core::cleanup::Cleanup;
 use polyscribe_core::cloud::{CloudBackend, CloudProvider, MISTRAL};
 use polyscribe_core::find_model_file;
 use polyscribe_core::ui::progress::TranscriptProgress;
@@ -24,6 +25,7 @@ use polyscribe_core::youtube::{
 };
 use serde::Serialize;
 
+use crate::cleanup::clean_cues;
 use crate::cli::Engine;
 use crate::transcribe::{ResolvedEngine, resolve_engine};
 use crate::youtube_cache::{
@@ -215,6 +217,7 @@ pub fn run(
     model: Option<String>,
     yes: bool,
     gpu_backend: crate::cli::GpuBackend,
+    cleanup: Cleanup,
 ) -> Result<()> {
     let yt_url = validate_youtube_url(&url)
         .map_err(|error| youtube_error(YouTubeErrorKind::InvalidUrl, error.to_string()))?;
@@ -294,6 +297,7 @@ pub fn run(
                     output.as_deref(),
                     &record,
                     no_frontmatter,
+                    &cleanup,
                 );
             }
             Ok(Lookup::Hit(_)) | Ok(Lookup::Invalid) => {
@@ -354,6 +358,7 @@ pub fn run(
         output.as_deref(),
         &record,
         no_frontmatter,
+        &cleanup,
     )
 }
 
@@ -1356,6 +1361,9 @@ fn classify_downloader_youtube_error(stderr: &str) -> YouTubeErrorKind {
     }
 }
 
+/// Render the transcript of `record`. The cleanup applies here and not
+/// before the cache write, keyed by the model of the source, so the cached
+/// cues stay raw and a changed rule needs no new transcription.
 fn write_transcript(
     source_url: &str,
     video_id: &str,
@@ -1363,11 +1371,11 @@ fn write_transcript(
     output_path: Option<&Path>,
     record: &CacheRecord,
     no_frontmatter: bool,
+    cleanup: &Cleanup,
 ) -> Result<()> {
     let request = &record.identity.request;
     let metadata = &record.metadata;
     let source = &record.identity.source;
-    let cues = &record.cues;
     let normalization = &record.normalization;
     let cloud_source_name;
     let (
@@ -1440,6 +1448,8 @@ fn write_transcript(
             )
         }
     };
+    let cleaned = clean_cues(cleanup, model, &record.cues);
+    let cues: &[CaptionCue] = &cleaned;
     let rendered = match format {
         // srt cannot carry metadata; it stays plain cues in every mode.
         "txt" if !no_frontmatter => {
@@ -1755,6 +1765,7 @@ mod tests {
             None,
             false,
             crate::cli::GpuBackend::Auto,
+            Cleanup::none(),
         )
         .unwrap_err()
         .to_string();
@@ -2061,6 +2072,7 @@ mod tests {
             Some(&json_path),
             &record,
             false,
+            &Cleanup::none(),
         )
         .unwrap();
         let json: serde_json::Value =
@@ -2082,6 +2094,7 @@ mod tests {
             Some(&txt_path),
             &record,
             false,
+            &Cleanup::none(),
         )
         .unwrap();
         let txt = std::fs::read_to_string(&txt_path).unwrap();
@@ -2093,6 +2106,162 @@ mod tests {
         assert!(txt.contains("language: null"), "{txt}");
         assert!(txt.contains("hello"), "{txt}");
         assert!(!txt.contains("speaker1"), "{txt}");
+    }
+
+    fn cue_with(text: &str, start_ms: u64) -> CaptionCue {
+        CaptionCue {
+            start_ms,
+            end_ms: start_ms + 1000,
+            text: text.to_string(),
+            speaker: None,
+            speaker_marker: false,
+        }
+    }
+
+    fn token_cleanup(models: &[&str]) -> Cleanup {
+        use polyscribe_core::cleanup::{CleanupConfig, CleanupRule};
+        let config = CleanupConfig {
+            presets: Vec::new(),
+            rule: vec![CleanupRule {
+                models: models.iter().map(|model| (*model).to_string()).collect(),
+                pattern: r"<\|[a-z:0-9]+\|>".to_string(),
+                replace: String::new(),
+            }],
+        };
+        Cleanup::compile(&config, &[]).unwrap()
+    }
+
+    fn record_with_tokens(source: SourceIdentity) -> CacheRecord {
+        let mut record = test_record(source);
+        record.cues = vec![
+            cue_with("hello <|speaker:0|> there", 0),
+            cue_with("<|endoftext|>", 1000),
+            cue_with("bye", 2000),
+        ];
+        record.original_cues = record.cues.clone();
+        record
+    }
+
+    fn whisper_source() -> SourceIdentity {
+        local_source().0
+    }
+
+    #[test]
+    fn write_transcript_cleans_at_output_time_and_leaves_the_cache_record_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = record_with_tokens(whisper_source());
+        let cleanup = token_cleanup(&["ggml-*"]);
+
+        let json_path = dir.path().join("out.json");
+        write_transcript(
+            "u",
+            "dQw4w9WgXcQ",
+            "json",
+            Some(&json_path),
+            &record,
+            false,
+            &cleanup,
+        )
+        .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(json["cue_count"], 2, "the empty cue is dropped");
+        assert_eq!(json["cues"][0]["text"], "hello there");
+        assert_eq!(json["cues"][1]["text"], "bye");
+
+        let srt_path = dir.path().join("out.srt");
+        write_transcript(
+            "u",
+            "dQw4w9WgXcQ",
+            "srt",
+            Some(&srt_path),
+            &record,
+            false,
+            &cleanup,
+        )
+        .unwrap();
+        let srt = std::fs::read_to_string(&srt_path).unwrap();
+        assert!(
+            srt.contains("2\n00:00:02,000 --> 00:00:03,000\nbye"),
+            "{srt}"
+        );
+        assert!(!srt.contains("<|"), "{srt}");
+
+        let txt_path = dir.path().join("out.txt");
+        write_transcript(
+            "u",
+            "dQw4w9WgXcQ",
+            "txt",
+            Some(&txt_path),
+            &record,
+            true,
+            &cleanup,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&txt_path).unwrap().trim(),
+            "hello there bye"
+        );
+
+        assert_eq!(record.cues[0].text, "hello <|speaker:0|> there");
+        assert_eq!(record.cues.len(), 3, "the cached cues are never modified");
+        assert_eq!(record.original_cues, record.cues);
+    }
+
+    #[test]
+    fn write_transcript_keys_the_rules_by_the_model_of_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let cleanup = token_cleanup(&["voxtral-*"]);
+        let txt_path = dir.path().join("out.txt");
+
+        // A local Whisper source: the rule of voxtral-* does not apply.
+        let record = record_with_tokens(whisper_source());
+        write_transcript(
+            "u",
+            "dQw4w9WgXcQ",
+            "txt",
+            Some(&txt_path),
+            &record,
+            true,
+            &cleanup,
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(&txt_path)
+                .unwrap()
+                .contains("<|speaker:0|>")
+        );
+
+        // The cloud model "voxtral-mini-transcribe-3" and the local Voxtral
+        // wrapper's model string match.
+        for source in [
+            SourceIdentity::CloudVoxtral {
+                model: "voxtral-mini-transcribe-3".to_string(),
+                language_hint: None,
+            },
+            SourceIdentity::LocalVoxtral {
+                model: "voxtral-mini-local".to_string(),
+                language: None,
+                language_hint: None,
+                protocol_version: 1,
+            },
+        ] {
+            let record = record_with_tokens(source);
+            write_transcript(
+                "u",
+                "dQw4w9WgXcQ",
+                "txt",
+                Some(&txt_path),
+                &record,
+                true,
+                &cleanup,
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&txt_path).unwrap().trim(),
+                "hello there bye"
+            );
+        }
     }
 
     #[test]
@@ -2111,6 +2280,7 @@ mod tests {
             Some(&json_path),
             &record,
             false,
+            &Cleanup::none(),
         )
         .unwrap();
         let json: serde_json::Value =
@@ -2156,6 +2326,7 @@ mod tests {
             Some(&json_path),
             &record,
             false,
+            &Cleanup::none(),
         )
         .unwrap();
         let json: serde_json::Value =
@@ -2184,13 +2355,31 @@ mod tests {
             language_hint: Some("en".to_string()),
         });
         let txt_path = dir.path().join("out.txt");
-        write_transcript("u", "dQw4w9WgXcQ", "txt", Some(&txt_path), &record, false).unwrap();
+        write_transcript(
+            "u",
+            "dQw4w9WgXcQ",
+            "txt",
+            Some(&txt_path),
+            &record,
+            false,
+            &Cleanup::none(),
+        )
+        .unwrap();
         let txt = std::fs::read_to_string(&txt_path).unwrap();
         assert!(!txt.contains("speaker1"), "{txt}");
         assert!(txt.contains("engine: \"whisper\""), "{txt}");
 
         let json_path = dir.path().join("out.json");
-        write_transcript("u", "dQw4w9WgXcQ", "json", Some(&json_path), &record, false).unwrap();
+        write_transcript(
+            "u",
+            "dQw4w9WgXcQ",
+            "json",
+            Some(&json_path),
+            &record,
+            false,
+            &Cleanup::none(),
+        )
+        .unwrap();
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
         assert_eq!(json["source"], "local-whisper");
