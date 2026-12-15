@@ -57,13 +57,15 @@ Accepted media extensions are `mp3`, `wav`, `m4a`, `mp4`, `aac`, `flac`, `ogg`, 
 | `--model <ID>` | provider default | Model id of `--engine cloud` as the provider names it. Defaults: `voxtral-mini-transcribe-3` for `mistral`, `openai/whisper-large-v3-turbo` for `openrouter`. A `model` in `config.toml` is used only with the `provider` set there. `--provider` or `--model` with another engine is an error. |
 | `--yes` | off | Acknowledge that the cloud engines upload audio and suppress the one-time warning. `POLYSCRIBE_CLOUD_OK=1` does the same. |
 | `--gpu-backend <GPU_BACKEND>` | `auto` | Choose `auto`, `cpu`, `cuda`, or `hip`. GPU values require a matching compiled backend and available device. Only used with `--engine whisper`. |
+| `--cleanup <PRESET>` | none | Add a shipped [cleanup preset](#text-cleanup) for this run on top of `config.toml`: `control-tokens` or `audio-events`. Repeatable. |
+| `--raw` | off | No text cleanup for this run; the `[cleanup]` table of `config.toml` is ignored. Conflicts with `--cleanup`. |
 | `--gpu-layers <GPU_LAYERS>` | `0` | Hidden and reserved. It currently has no supported effect; omit it. |
 
 ### Transcription engines
 
 - `whisper` (default) is the local whisper.cpp engine described above, including the `cuda` and `hip` backends. It is unchanged.
 - `voxtral-cloud` sends audio to the Mistral Audio Transcriptions API (`POST https://api.mistral.ai/v1/audio/transcriptions`). It is part of every build, needs no GPU and therefore works the same in the CPU, CUDA and HIP builds. It is opt-in with no automatic fallback from a local engine. Before the first upload of a run a one-line warning goes to stderr. The API key is read from `MISTRAL_API_KEY`, then from the system keyring (store it with `polyscribe key set mistral`, see [`key`](#key)), then from the file `mistral_token` in the polyscribe config directory (`~/.config/polyscribe/mistral_token` on Linux, `POLYSCRIBE_MISTRAL_TOKEN_FILE` overrides the path; keep it `chmod 600`, a file readable by others gets a warning). It is never logged or written to files. Long audio is decoded locally in 30 s windows and uploaded as small WAV chunks (one request each); segment timestamps from the API are shifted to the window position, and when the API returns none, the chunk bounds are used. Retries happen only on HTTP 429 and 5xx (at most 3, with exponential backoff). On a 429 that names its reset (`Retry-After` in seconds, or OpenRouter's `X-RateLimit-Reset`), PolyScribe waits for the reset up to 65 s instead; a later reset, such as OpenRouter's daily free-model limit, fails at once with the time until it resets. It is covered by tests against a local mock server and was exercised once against the live API with a 3-minute English clip.
-- `cloud` uploads to the provider chosen with `--provider` (or `provider` in `config.toml`), with the same retries and warning as `voxtral-cloud` and no fallback. `--provider mistral` is the same service as `voxtral-cloud`, with the model from `--model`. `--provider openrouter` sends each chunk to OpenRouter's transcription endpoint (`POST https://openrouter.ai/api/v1/audio/transcriptions`, OpenAI-compatible, `response_format=verbose_json` with segment timestamps). OpenRouter passes the audio on to the provider of the model (the model id prefix, for example `openai/...` or `fish-audio/...`), and the upload warning names both. Models that cannot return timestamps answer the timestamp fields with HTTP 400; PolyScribe then warns, sends the chunk once more without them and keeps that for the rest of the run, so each chunk becomes one entry with the chunk bounds as times (coarse for SRT). A second HTTP 400 for the same chunk is reported as an error. The default model `openai/whisper-large-v3-turbo` returns segments; `GET https://openrouter.ai/api/v1/audio/transcriptions/models` lists the models with `verbose_json` support. The API key is read from `OPENROUTER_API_KEY`, then the system keyring (`polyscribe key set openrouter`), then the file `openrouter_token` in the config directory (`POLYSCRIBE_OPENROUTER_TOKEN_FILE` overrides the path). Free models (`:free` suffix) are limited by OpenRouter to 20 requests per minute and 50 per day, or 1000 per day after at least $10 of purchased credits (per [OpenRouter's limits page](https://openrouter.ai/docs/api_reference/limits)); every chunk is one request. OpenRouter therefore gets 300 s windows (about 9.6 MB of WAV per request, below its 25 MB upload limit), so each request covers 5 minutes of audio and the free-model request limits count per window; `voxtral-cloud` and `--provider mistral` keep 30 s windows. Whether a given `:free` model is served by the transcription endpoint at all is only known from a live run. A segment longer than 15 s is split into cues of at most 10 s at sentence ends (a cue is cut at a sentence end once it is 3 s long, and inside a sentence only to stay below 10 s) when the response carries per-word times for it, which the `fish-audio/...` models do (they otherwise return one segment per upload); the segment text with its punctuation and annotations is kept, and when the words do not line up with the text, or the model sends none, the segment stays as returned. Model control tokens such as `<|speaker:0|>` are removed from the text of every cloud provider; bracketed annotations like `[voice from the audio]` or `[music]` are kept.
+- `cloud` uploads to the provider chosen with `--provider` (or `provider` in `config.toml`), with the same retries and warning as `voxtral-cloud` and no fallback. `--provider mistral` is the same service as `voxtral-cloud`, with the model from `--model`. `--provider openrouter` sends each chunk to OpenRouter's transcription endpoint (`POST https://openrouter.ai/api/v1/audio/transcriptions`, OpenAI-compatible, `response_format=verbose_json` with segment timestamps). OpenRouter passes the audio on to the provider of the model (the model id prefix, for example `openai/...` or `fish-audio/...`), and the upload warning names both. Models that cannot return timestamps answer the timestamp fields with HTTP 400; PolyScribe then warns, sends the chunk once more without them and keeps that for the rest of the run, so each chunk becomes one entry with the chunk bounds as times (coarse for SRT). A second HTTP 400 for the same chunk is reported as an error. The default model `openai/whisper-large-v3-turbo` returns segments; `GET https://openrouter.ai/api/v1/audio/transcriptions/models` lists the models with `verbose_json` support. The API key is read from `OPENROUTER_API_KEY`, then the system keyring (`polyscribe key set openrouter`), then the file `openrouter_token` in the config directory (`POLYSCRIBE_OPENROUTER_TOKEN_FILE` overrides the path). Free models (`:free` suffix) are limited by OpenRouter to 20 requests per minute and 50 per day, or 1000 per day after at least $10 of purchased credits (per [OpenRouter's limits page](https://openrouter.ai/docs/api_reference/limits)); every chunk is one request. OpenRouter therefore gets 300 s windows (about 9.6 MB of WAV per request, below its 25 MB upload limit), so each request covers 5 minutes of audio and the free-model request limits count per window; `voxtral-cloud` and `--provider mistral` keep 30 s windows. Whether a given `:free` model is served by the transcription endpoint at all is only known from a live run. A segment longer than 15 s is split into cues of at most 10 s at sentence ends (a cue is cut at a sentence end once it is 3 s long, and inside a sentence only to stay below 10 s) when the response carries per-word times for it, which the `fish-audio/...` models do (they otherwise return one segment per upload); the segment text with its punctuation and annotations is kept, and when the words do not line up with the text, or the model sends none, the segment stays as returned. The text is kept exactly as the model returns it, including control tokens such as `<|speaker:0|>` and bracketed annotations like `[music]`; [Text cleanup](#text-cleanup) removes them on request.
 - `auto` picks the engine per run. It uses `voxtral-cloud` only when the token file exists and holds a non-empty key (same path as above, including the `POLYSCRIBE_MISTRAL_TOKEN_FILE` override); in that case a one-line notice on stderr names the token file and states that audio is uploaded, and `--engine whisper` stays local (suppress the notice with `--yes` or `POLYSCRIBE_CLOUD_OK=1`). The `MISTRAL_API_KEY` environment variable alone does NOT activate the cloud in `auto`, because other tools set it too and audio would otherwise be uploaded unintentionally. A key stored only in the system keyring does not activate it either; `auto` looks for the token file only. Without the token file, `auto` runs the local `whisper` engine. When `auto` uses the cloud and a request fails (network error, HTTP 401, 429 after the retries, 5xx, or a broken response), a warning with the scrubbed error goes to stderr and the rest of the run falls back to local whisper; the fallback is sticky, so the cloud is not tried again in that run. Explicit `--engine voxtral-cloud` gets no fallback and aborts on error as before.
 - AMD GPUs: whisper with `gpu-hip` stays the GPU path. `voxtral-cloud` is the AMD-friendly Voxtral route, because the compute happens at Mistral. A local Voxtral engine is not part of this build.
 
@@ -131,6 +133,8 @@ polyscribe youtube [OPTIONS] <URL>
 | `--model <ID>` | provider default | Model id of `--engine cloud`, same rules as for `transcribe`. |
 | `--yes` | off | Acknowledge that the cloud engines upload audio and suppress the one-time warning. `POLYSCRIBE_CLOUD_OK=1` does the same. |
 | `--gpu-backend <GPU_BACKEND>` | `auto` | Choose `auto`, `cpu`, `cuda`, or `hip` for local Whisper fallback/transcription. |
+| `--cleanup <PRESET>` | none | Add a shipped [cleanup preset](#text-cleanup) for this run on top of `config.toml`: `control-tokens` or `audio-events`. Repeatable. Applied when the transcript is written, so the cache keeps the raw text. |
+| `--raw` | off | No text cleanup for this run; the `[cleanup]` table of `config.toml` is ignored. Conflicts with `--cleanup`. |
 
 Supported URLs use HTTPS YouTube forms such as `youtube.com/watch`, `youtu.be`, `youtube.com/embed`, and `youtube.com/shorts`.
 
@@ -269,6 +273,8 @@ polyscribe record [OPTIONS]
 | `--window <WINDOW>` | 5 seconds | Live window duration in seconds. Values must be finite and at least 2 seconds. |
 | `-o`, `--output <OUTPUT>` | no file | Also write transcript lines to this file, truncating an existing file. |
 | `--gpu-backend <GPU_BACKEND>` | `auto` | Choose `auto`, `cpu`, `cuda`, or `hip`; GPU choices need a matching build and device. |
+| `--cleanup <PRESET>` | none | Add a shipped [cleanup preset](#text-cleanup) for this run on top of `config.toml`: `control-tokens` or `audio-events`. Repeatable. |
+| `--raw` | off | No text cleanup for this run; the `[cleanup]` table of `config.toml` is ignored. Conflicts with `--cleanup`. |
 
 Examples:
 
@@ -351,6 +357,77 @@ polyscribe models add ggerganov/whisper.cpp ggml-tiny.en.bin
 
 An English-only model can only be used with English. A multilingual model can use language detection where the command supports it, or an explicit language hint.
 
+## Text cleanup
+
+Transcripts are raw by default: the text of every segment is what the model returned, trimmed. Nothing is stripped, not even model control tokens such as `<|speaker:0|>` or annotations such as `[music]`. Text cleanup is opt-in and applies to every engine: `whisper`, `voxtral-cloud`, `cloud`, `auto` (with its fallback), the optional local Voxtral wrapper of `youtube`, and `record`.
+
+Cleanup is a list of regular-expression rules. Each rule can be limited to the models whose id matches a glob, so a quirk of one model does not touch the others. Rules come from two places:
+
+- the `[cleanup]` table of `config.toml` (always on when present), and
+- `--cleanup <PRESET>` on `transcribe`, `record` and `youtube` (this run only, repeatable, added after the presets of `config.toml`). `--raw` turns all cleanup off for a run, including the table in `config.toml`; it conflicts with `--cleanup`.
+
+### Configuration
+
+```toml
+[cleanup]
+presets = ["control-tokens", "audio-events"]   # shipped presets, in this order
+
+[[cleanup.rule]]
+models = ["fish-audio/*", "openai/whisper-?"]   # globs on the model id; omit or leave empty for every model
+pattern = '(\w+)-(\w+)'                         # Rust regex syntax
+replace = "$2 $1"                               # optional; empty (the default) deletes the match
+
+[[cleanup.rule]]
+pattern = 'um,? '
+```
+
+- `pattern` uses the syntax of the Rust [`regex`](https://docs.rs/regex/latest/regex/#syntax) crate (no look-around or backreferences; matching runs in linear time). Use a TOML literal string (single quotes) to avoid doubling backslashes.
+- `replace` may refer to capture groups with `$1` or `${name}`. Write `$$` for a literal dollar sign.
+- `models` is a list of globs on the model id (see [the model id per engine](#the-model-id-per-engine)). `*` matches any run of characters, including `/`; `?` matches exactly one character; every other character is literal. A glob must match the whole id and is case-sensitive. A rule without `models`, or with an empty list, applies to every model. An empty glob string is an error.
+- Unknown keys in the `[cleanup]` table or a rule are errors.
+
+### Presets
+
+- `control-tokens` replaces every match of `<\|[^\s|<]*\|>` with one space. It removes model control tokens such as `<|speaker:0|>` or `<|endoftext|>`; the text between the delimiters is empty or holds no whitespace, `|` or `<`.
+- `audio-events` replaces every match of `\[[^\]\n]{1,80}\]` with one space. It removes short bracketed annotations on one line such as `[music]` or `[speaking with a robotic voice]`; longer brackets stay.
+
+Both presets apply to every model and are off unless named in `presets` or with `--cleanup`. An unknown preset name is an error that lists the known ones.
+
+### Order and result
+
+- Rules run in this order: the presets in the order named (those of `config.toml`, then those of `--cleanup`, duplicates ignored), then the `[[cleanup.rule]]` entries in file order. Each rule sees the output of the one before it.
+- When at least one rule changed the text, runs of whitespace collapse to one space and the result is trimmed. When no rule changed it, the text is only trimmed and otherwise byte-identical.
+- A segment (an entry in `transcribe` and `record`, a cue in `youtube`) whose text is empty after the cleanup is dropped. The ids of `transcribe` outputs are assigned after that, so they stay consecutive; a dropped `youtube` cue is not counted in `cue_count`, and the SRT numbering stays consecutive.
+- An invalid regex, an invalid or empty glob, or an unknown preset fails the command before any work (no download, no upload, no recording) with a message such as `cleanup.rule[0]: invalid pattern "(unclosed": ...`. `--raw` skips this check, but `config.toml` itself is still parsed.
+
+### The model id per engine
+
+A rule with `models` applies when one of its globs matches the id of the model that produced the text. After an `--engine auto` fallback that is the local model, not the cloud model.
+
+| Engine | Model id |
+|---|---|
+| `voxtral-cloud` | The model id sent to the API: `--voxtral-model`, else `voxtral-mini-transcribe-3`. |
+| `cloud` | The model id sent to the API: `--model`, else the `model` of `config.toml` for the same provider, else the provider default, for example `fish-audio/transcribe-2-pro:free` or `openai/whisper-large-v3-turbo`. |
+| `whisper` (`transcribe`, `record`, `youtube`) | The file name of the Whisper model file, for example `ggml-base.bin`, without the directory. `youtube` shows the same name as `model` in its JSON and frontmatter. |
+| `auto` | The cloud model id while the cloud works; after the fallback the file name of the Whisper model. |
+| Local Voxtral wrapper (`youtube`) | The model string of the wrapper's source, shown as `model` in the JSON and frontmatter. |
+
+JSON transcripts passed to `transcribe` are merged as they are: nothing is transcribed, so no cleanup runs and `--cleanup` has no effect on them.
+
+### Where it applies
+
+- `transcribe` cleans the entries of each audio or video input right after the engine returns them, before sorting, merging and writing the JSON, TOML and SRT outputs.
+- `record` cleans each segment before it is printed or written to `--output`, and the provisional text on stderr.
+- `youtube` cleans when the transcript is rendered. The transcript cache keeps the raw cues, and the cache key does not change, so a changed rule or a different `--cleanup` needs no new transcription and shows up on the next cache hit. The cue count in the output and in the stderr summary is the count after the cleanup.
+
+```bash
+# Remove control tokens and bracketed annotations for one run
+polyscribe transcribe --engine cloud --provider openrouter --cleanup control-tokens --cleanup audio-events --language en -o out talk.wav
+
+# Ignore the cleanup rules of config.toml
+polyscribe youtube --raw 'https://youtu.be/VIDEO_ID'
+```
+
 ## Configuration and environment
 
 Optional defaults can be stored in `~/.config/polyscribe/config.toml` (or at the path in `POLYSCRIBE_CONFIG`). Precedence is `CLI flags > env vars > config.toml > built-in defaults`:
@@ -362,9 +439,17 @@ language = "de"
 voxtral_model = "voxtral-mini-transcribe-3"
 provider = "openrouter"  # engine = "cloud": "mistral" | "openrouter"
 model = "openai/whisper-large-v3-turbo"  # used only with this provider
+
+[cleanup]               # optional, see Text cleanup
+presets = ["control-tokens"]
+
+[[cleanup.rule]]
+models = ["fish-audio/*"]
+pattern = "\\s+([,.!?])"
+replace = "$1"
 ```
 
-`models_dir` and `plugins_dir` are also supported (`POLYSCRIBE_MODELS_DIR` overrides `models_dir`).
+`models_dir` and `plugins_dir` are also supported (`POLYSCRIBE_MODELS_DIR` overrides `models_dir`). The `[cleanup]` table is described in [Text cleanup](#text-cleanup).
 
 | Variable | Purpose and default |
 |---|---|

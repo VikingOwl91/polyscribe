@@ -4,10 +4,11 @@
 
 PolyScribe is a Cargo workspace CLI that orchestrates:
 
-- `polyscribe-cli` (`crates/polyscribe-cli`): the `polyscribe` binary. `cli.rs` defines the Clap interface and `main.rs` dispatches commands. `transcribe.rs` handles local file transcription and JSON transcript merging; `record.rs` handles live capture; `key.rs` manages cloud API keys in the system keyring; `youtube.rs`, `youtube_voxtral.rs`, `youtube_transcript.rs`, `youtube_process.rs`, and `youtube_cache.rs` implement audio-only YouTube acquisition, validation, process supervision, and caching. `output.rs` handles CLI output modes.
+- `polyscribe-cli` (`crates/polyscribe-cli`): the `polyscribe` binary. `cli.rs` defines the Clap interface and `main.rs` dispatches commands. `transcribe.rs` handles local file transcription and JSON transcript merging; `record.rs` handles live capture; `cleanup.rs` builds the run's text cleanup and applies it to each engine's output; `key.rs` manages cloud API keys in the system keyring; `youtube.rs`, `youtube_voxtral.rs`, `youtube_transcript.rs`, `youtube_process.rs`, and `youtube_cache.rs` implement audio-only YouTube acquisition, validation, process supervision, and caching. `output.rs` handles CLI output modes.
 - `polyscribe-core` (`crates/polyscribe-core`): the engine —
   - `backend.rs`: backend selection, the `TranscribeBackend` implementations (CPU/CUDA/HIP via whisper-rs) and the reconciliation of the windows,
   - `capture.rs`: the live capture from PipeWire (`PipeWireCapture`),
+  - `cleanup.rs`: opt-in text cleanup rules (regex, scoped to models by a glob on the model id),
   - `chunked.rs`: the incremental decoding of a media file into windows of audio,
   - `models.rs`: model discovery, manifest caching, downloads, and the interactive downloader,
   - `model_manager.rs`: `ModelManager` (manifest, cache, ranged concurrent downloads, SHA-256 verification, gc/rm/verify),
@@ -27,7 +28,8 @@ The executable entry point is `crates/polyscribe-cli/src/main.rs`; the command a
 2) For media, audio is streamed from ffmpeg and decoded to 16 kHz mono PCM f32 in memory.
 3) A Whisper model is located from `WHISPER_MODEL`, the configured/default transcription models directory, or the model-download cache fallback. If selecting from a directory, the largest `*.bin` is chosen.
 4) The selected backend transcribes via whisper-rs, producing segments.
-5) Segments are sorted, reindexed, and written to JSON + TOML + SRT (or JSON to stdout).
+5) Unless the run is raw, the text of each segment is cleaned with the configured cleanup rules, keyed by the model that produced it (see [Text cleanup](usage.md#text-cleanup)); segments left empty are dropped. JSON inputs are merged without cleanup.
+6) Segments are sorted, reindexed, and written to JSON + TOML + SRT (or JSON to stdout).
 
 ## Data flow (youtube)
 
@@ -35,7 +37,7 @@ The executable entry point is `crates/polyscribe-cli/src/main.rs`; the command a
 2) On a miss, `yt-dlp` runs once for bounded JSON metadata and once to download `bestaudio/best`. Its config is ignored, subtitle-writing options are disabled, and downloader retries are set to zero. The returned video ID must match the requested ID.
 3) The downloaded audio is passed to the configured local Voxtral executable if present. Voxtral is an external protocol-v1 wrapper, not a backend compiled into PolyScribe. An unavailable, failed, timed-out, oversized, or invalid Voxtral result enters the single local Whisper fallback with the same audio.
 4) `youtube_transcript.rs` applies the same cue validation to both engines. Whisper's cues are sorted before validation; line endings are normalized, timestamps and text are bounded, and control characters are rejected. Cache validation repeats these checks before data is read or written.
-5) A successful cue set and source identity are cached independently of TXT/SRT/JSON rendering. JSON output includes the source URL, video ID, available metadata, requested/reported language, engine, model, and cues. Captions are never fetched or represented as an alternate source.
+5) A successful cue set and source identity are cached independently of TXT/SRT/JSON rendering, and raw: the text cleanup rules (see [Text cleanup](usage.md#text-cleanup)) apply when a transcript is rendered, so the cache key does not depend on them. JSON output includes the source URL, video ID, available metadata, requested/reported language, engine, model, and cues. Captions are never fetched or represented as an alternate source.
 
 Cookie selection precedes cache lookup: `--cookies FILE` overrides the default `<ConfigService project config directory>/youtube/cookies.txt`; `--no-cookies` skips discovery and conflicts with the explicit option. On Unix, default discovery walks the absolute path using descriptor-relative opens with `O_NOFOLLOW`. Only `ENOENT` means absence. Before reading credentials it validates held directory descriptors and the final regular file: the `youtube` directory and cookie file must be user-owned with no group/other access; the app directory must be user-owned without group/other write permission; ancestors must belong to root or the user and disallow group/other writes except root-owned sticky directories. Default-path symlinks and unsafe existing files fail closed. Explicit paths retain their earlier regular-file/size checks and may follow symlinks. Non-Unix builds retain explicit cookie selection without automatic discovery.
 
