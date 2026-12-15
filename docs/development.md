@@ -4,7 +4,7 @@ This document describes how to build, test, and run PolyScribe locally, and how 
 
 ## Prerequisites
 
-- Rust 1.88 or newer (the MSRV; `rustup` recommended). `rust-toolchain.toml` pins 1.89 for development/CI.
+- Rust 1.88 or newer (the MSRV; `rustup` recommended). Development and CI follow the stable toolchain (`rust-toolchain.toml`); the MSRV stays 1.88 and is checked by the CI `msrv` job.
 - A C/C++ toolchain, `cmake`, and `libclang` — `whisper-rs-sys` compiles whisper.cpp and generates Rust bindings with bindgen.
 - `ffmpeg` installed and on `PATH` (runtime for media transcription, and one integration test).
 - For GPU builds: the matching toolchains and libraries (CUDA, ROCm).

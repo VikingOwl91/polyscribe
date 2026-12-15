@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 
 [toolchain]
-channel = "1.89.0"
+channel = "stable"
 components = ["clippy", "rustfmt"]
 profile = "minimal"
